@@ -85,7 +85,7 @@
 
 set -uo pipefail
 
-HC_VERSION=0.2.0     # sre-baremetal-watchdog release; bump with each tag
+HC_VERSION=0.2.1     # sre-baremetal-watchdog release; bump with each tag
 
 THRESHOLD_VARS=(CPU_WARN CPU_CRIT INLET_WARN INLET_CRIT EXHAUST_WARN EXHAUST_CRIT
                 DISK_WARN DISK_CRIT NVME_WARN NVME_CRIT GPU_WARN GPU_CRIT
@@ -524,7 +524,7 @@ check_cooling() {
         st=0
         if   [[ $rd == *fail* || $rd == *"non-recoverable"* || $rd == *"to off line"* ]]; then st=2
         elif [[ $rd == *degraded* || $rd == *"redundancy lost"* || $rd == *non-redundant* ]]; then st=1
-        elif [[ $rd =~ ^0(\.0+)?\ (RPM|percent) ]]; then st=2; rd="$rd (stopped)"
+        elif [[ $rd != *redundan* && $rd =~ ^0(\.0+)?\ (RPM|percent) ]]; then st=2; rd="$rd (stopped)"
         fi
         shopt -u nocasematch
         (( floor > st )) && st=$floor
@@ -534,6 +534,7 @@ check_cooling() {
         local fx="" fu=""
         if [[ $rd =~ ^([0-9.]+)\ (RPM|percent) ]]; then fx=${BASH_REMATCH[1]}; fu=${BASH_REMATCH[2]/percent/%}; fi
         if [[ $rd == *[Rr]edundan* ]]; then
+            [[ $val =~ ^[0-9.]+(%|\ RPM),\ (.*)$ ]] && val=${BASH_REMATCH[2]}
             line cooling "$st" fan "bmc $n" "$val"
         else
             # keep healthy fans to one summary line; show each fan that is not OK
@@ -807,8 +808,15 @@ check_storage() {
         [[ $ip =~ ^[0-9]+$ ]] && v+=", inodes ${ip}%"
         v+="  (warn $FS_WARN, crit $FS_CRIT)"
         if (( ro )); then st=2; v="READ-ONLY (should be read-write), $v"; fi
+        # the disk dropped off the bus (USB reset, controller hiccup): the kernel still
+        # holds the mount, but the device node is gone or came back under another name
+        if [[ $src == /dev/* && ! -b $src ]]; then st=2; v="DEVICE $src GONE (unmount, fsck, remount), $v"; fi
         line storage "$st" fs "$mnt" "$v" "$pct" % "$FS_WARN" "$FS_CRIT"
-        [[ $ip =~ ^[0-9]+$ ]] && rec storage "${STATUS_TAG[st]}" inodes "$mnt" "${ip}% inodes used" "$ip" % "$FS_WARN" "$FS_CRIT"
+        local ist=0
+        if [[ $ip =~ ^[0-9]+$ ]]; then
+            if (( ip >= FS_CRIT )); then ist=2; elif (( ip >= FS_WARN )); then ist=1; fi
+        fi
+        [[ $ip =~ ^[0-9]+$ ]] && rec storage "${STATUS_TAG[ist]}" inodes "$mnt" "${ip}% inodes used" "$ip" % "$FS_WARN" "$FS_CRIT"
     done < <(df -PT 2>/dev/null | tail -n +2)
 
     # ext4 error counters (persist in the superblock until fsck clears them)

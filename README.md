@@ -17,7 +17,7 @@ source (`ipmitool`, `smartmontools`, ...) is skipped cleanly when missing.
 |---|---|---|---|---|
 | Dell PowerEdge R630 | iDRAC 8 (fw 2.70) | PERC H730P Mini (`megaraid,N`) | Ubuntu 26.04 | all sections |
 | HPE ProLiant DL360e Gen8 | iLO 4 | Smart Array Gen8 (`cciss,N`) | Ubuntu 22.04 | all sections; no intrusion sensor (needs HPE's optional kit) |
-| HP ProLiant DL360 G6 | iLO 2 | Smart Array G6 (`cciss,N`) | Ubuntu 18.04 | temps, storage, fingerprint; BMC sections need `ipmitool` installed |
+| HP ProLiant DL360 G6 | iLO 2 | Smart Array G6 (`cciss,N`) | Ubuntu 18.04 | all sections; no intrusion sensor; one board sensor (`Temp 28`, system board) idles at ~90 C with no BMC threshold, see [Troubleshooting](#troubleshooting) |
 
 Other vendors that expose standard IPMI sensors (Supermicro, Lenovo, ...) should work:
 the checks key on IPMI sensor types and entity IDs, not vendor names. Untested hardware
@@ -28,8 +28,10 @@ may need small parsing fixes; please report the `ipmitool sdr` output that confu
 The ansible-playbooks repo deploys a **pinned tag** of this repo to each host with the
 `sre_baremetal_watchdog` role (`omnibusansibleplaybooks/healthcheck/roles/sre_baremetal_watchdog`):
 it installs `ipmitool` and `smartmontools`, puts the script at
-`/usr/local/sbin/healthcheck`, and creates the baseline directory `/var/lib/healthcheck`.
-Change the tool here, tag a release, then bump the pinned version in the playbook.
+`/usr/local/sbin/healthcheck`, writes `/etc/healthcheck.conf`, creates the baseline
+directory `/var/lib/healthcheck` and the [readings log](#readings-log), and installs a
+systemd timer that runs `healthcheck -q` every 15 minutes. Change the tool here, tag a
+release, then bump the pinned version in the playbook.
 
 Without Ansible, copying the one file is enough:
 
@@ -43,6 +45,38 @@ Or run it on hosts where it is not installed at all; it ships itself over SSH:
 ```bash
 ./healthcheck -q host1 host2
 ```
+
+### Onboarding a host
+
+Do this once per server, in order. Steps 2-4 need someone who knows the machine.
+
+1. **Deploy** with the role (or copy the file). Confirm it runs on its own:
+   ```bash
+   healthcheck -V                                   # pinned version
+   systemctl list-timers healthcheck.timer          # next run is scheduled
+   tail -1 /var/log/healthcheck/readings.jsonl      # the timer's first line
+   ```
+2. **Read the full report:** `healthcheck`. Every `WARN`/`CRIT` is either a real
+   problem (fix it, or ticket it) or a known quirk of that hardware (set a threshold for
+   that host in `/etc/healthcheck.conf`, through the role's `sre_baremetal_watchdog_thresholds`).
+   The `baseline none` warning is expected at this point.
+3. **Review the hardware history:** the `sel` lines of the report (or
+   `sudo ipmitool sel elist`). Cover openings, drive insertions and PSU events already
+   in the SEL predate the baseline; confirm they were your own onboarding work.
+4. **Record the baseline** once the hardware is known-good:
+   ```bash
+   healthcheck --accept
+   ```
+   It lists what it records (`ACPT` lines: board serial, DIMMs, PCI devices, NICs,
+   disks, the SEL position) and writes `/var/lib/healthcheck/baseline`. From now on any
+   difference, and any new SEL tamper event, is a `WARN`/`CRIT`.
+5. **Check again:** `healthcheck -q` should show only the real, still-open problems
+   from step 2, and no `hw` lines.
+
+After **planned** hardware work (a disk swap, a DIMM, opening the cover), run
+`healthcheck`, check that the changes listed are exactly the work you did, then run
+`healthcheck --accept` again. Unplanned changes are what this tool exists to catch:
+investigate them before accepting.
 
 ---
 
@@ -222,7 +256,8 @@ Some BMCs (HPE iLO 4) keep the IPMI status column at `ok` while the reading says
 | `bay bmc <bay>` | the BMC's drive-bay sensor | drive fault / in failed array -> CRIT; predictive failure / in critical (degraded) array / rebuild -> WARN |
 | `bay bmc chassis drive fault` | the BMC's overall drive-fault flag | `true` -> CRIT |
 | `kernel disk/RAID errors, last 24 h` | matching kernel log lines: RAID degraded/offline/failed/fault/predictive/rebuild, I/O and medium errors, ext4/XFS/btrfs errors, remount read-only | any -> WARN (count and last line) |
-| `fs <mount>` | space and inodes used | at or above `FS_WARN` / `FS_CRIT`; **read-only although `/` or `/etc/fstab` says read-write** -> CRIT |
+| `fs <mount>` | space and inodes used | at or above `FS_WARN` / `FS_CRIT`; **read-only although `/` or `/etc/fstab` says read-write** -> CRIT; **the mount's device node is gone** (the disk dropped off the bus, often a USB drive that came back under another name) -> CRIT |
+| `inodes <mount>` (log only) | inodes used, judged on its own | at or above `FS_WARN` / `FS_CRIT` |
 | `fs ext4 error counters` | errors ext4 recorded in each superblock | any -> WARN (they persist until `fsck` clears them) |
 
 Disks are found with `smartctl --scan-open` (which covers drives behind a Dell PERC as
@@ -408,6 +443,9 @@ RESULT host1: WARNING - 52 sensors (...); power 116 W (max 169), 4 checks (...);
 | `security: 'X' not readable this run` | that source needs sudo; it is skipped, not reported as missing |
 | `storage: kernel log not readable` | add the user to the `adm` group, or run with sudo |
 | `ssh/remote run failed (exit 255)` | host unreachable, or key auth not set up (`BatchMode` means no password prompts) |
+| `CRIT other bmc Temp N` on a sensor the BMC says is `ok` | the BMC has no threshold for that sensor, so the generic `OTHER_*` limits apply. Check its normal value in the BMC's web UI or the vendor's docs; if it is normal for that board, raise `OTHER_WARN`/`OTHER_CRIT` for that host only (HP DL360 G6 `Temp 28` idles at ~90 C) |
+| `fs <mount>: DEVICE /dev/X GONE` | the disk disappeared and the kernel still holds the dead mount (writes fail, ext4 errors pile up). Stop what writes there, `umount`, find the disk's new name (`lsblk`, `/dev/disk/by-id`), `fsck` it, remount; mount by `UUID=` in fstab so a rename cannot break it again |
+| `fs ext4 errors on X` keeps growing | the filesystem is still failing: see the line above, or the disk itself (`smart` lines) |
 | Run is slow | `--no-disks`, `--no-security` or `--no-power`. Each external command has a 30 s timeout |
 
 ### Requirements

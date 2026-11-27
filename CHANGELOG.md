@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.1 - 2026-11-27
+
+- **Fix:** HPE's fan redundancy sensor (`Fans`: "0 percent, Fully Redundant") was
+  reported as a stopped fan (CRIT). Redundancy sensors are now judged by their state
+  only and show it without the meaningless percent.
+- **Fix:** the logged `inodes` reading took the status of its mount (a read-only mount
+  logged "3% inodes used" as CRIT). It is now judged on its own thresholds.
+- **New:** a mount whose device node is gone (disk dropped off the bus, e.g. a USB disk
+  that re-enumerated as another `sdX`) is CRIT with "DEVICE /dev/X GONE".
+- README: "Onboarding a host" walkthrough, troubleshooting for board sensors without a
+  BMC threshold and for vanished mount devices; DL360 G6 / iLO 2 now tested with ipmitool.
+
 ## v0.2.0 - 2026-11-27
 
 - **Readings log:** every run appends one JSON line to
