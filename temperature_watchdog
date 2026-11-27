@@ -1,0 +1,537 @@
+#!/usr/bin/env bash
+#
+# temperature_watchdog - quick "is this box cooking?" check.
+#
+# Reads every temperature source it can find and flags anything near its limit:
+#   cpu/other  kernel hwmon sensors (coretemp, k10temp, nvme, drivetemp, ...)
+#   ipmi       BMC / iDRAC sensors: inlet, exhaust, CPU    (needs root or sudo -n)
+#   disk       SMART temps, incl. drives behind PERC/MegaRAID (needs root or sudo -n)
+#   gpu        nvidia-smi, if installed
+# and, from the same BMC, the power side of a hot or failing box:
+#   power      total draw in watts (DCMI; min/avg/max shown too)
+#   psu        each PSU's state, current and input voltage, plus PSU redundancy
+#
+# Usage:
+#   temperature_watchdog [options] [host ...]
+#
+#   no host    check this machine
+#   host ...   send this script to each host over SSH, run it there, collect results
+#
+# Options:
+#   -q, --quiet        print only sensors that are not OK, plus one RESULT line per host
+#   -w, --watch SECS   repeat every SECS seconds until Ctrl-C
+#   -f, --hosts FILE   read hosts from FILE (one per line, # comments allowed)
+#       --no-ipmi      skip BMC sensors (temperatures and power)
+#       --no-power     skip BMC power draw and PSU checks
+#       --no-disks     skip SMART disk temps (the slowest part on RAID boxes)
+#       --no-sudo      never call sudo (only unprivileged sources are read)
+#   -h, --help         show this help
+#
+# Thresholds in degrees C. Override with environment variables,
+# e.g.  INLET_WARN=30 temperature_watchdog host1 host2
+#   CPU_WARN=80      CPU_CRIT=90      (lowered further if the sensor reports its own limits)
+#   INLET_WARN=35    INLET_CRIT=42
+#   EXHAUST_WARN=60  EXHAUST_CRIT=70
+#   DISK_WARN=50     DISK_CRIT=60
+#   NVME_WARN=70     NVME_CRIT=80
+#   GPU_WARN=80      GPU_CRIT=90
+#   OTHER_WARN=75    OTHER_CRIT=90    (chipset, board, DIMMs, anything uncategorised)
+# Power thresholds in watts of total draw (defaults sized for ONE 1100 W PSU,
+# so they still hold when redundancy is lost):
+#   POWER_WARN=880   POWER_CRIT=1000
+# A BMC sensor that the BMC itself marks non-critical/critical is flagged regardless.
+# PSU states: AC lost / out of range / predictive failure / redundancy lost -> WARN,
+# PSU failure detected -> CRIT.
+#
+# Exit status (worst across all hosts, Nagios-compatible):
+#   0 OK   1 WARNING   2 CRITICAL   3 UNKNOWN (nothing readable, or SSH failed)
+
+set -uo pipefail
+
+THRESHOLD_VARS=(CPU_WARN CPU_CRIT INLET_WARN INLET_CRIT EXHAUST_WARN EXHAUST_CRIT
+                DISK_WARN DISK_CRIT NVME_WARN NVME_CRIT GPU_WARN GPU_CRIT
+                OTHER_WARN OTHER_CRIT POWER_WARN POWER_CRIT)
+: "${CPU_WARN:=80}"     "${CPU_CRIT:=90}"
+: "${INLET_WARN:=35}"   "${INLET_CRIT:=42}"
+: "${EXHAUST_WARN:=60}" "${EXHAUST_CRIT:=70}"
+: "${DISK_WARN:=50}"    "${DISK_CRIT:=60}"
+: "${NVME_WARN:=70}"    "${NVME_CRIT:=80}"
+: "${GPU_WARN:=80}"     "${GPU_CRIT:=90}"
+: "${OTHER_WARN:=75}"   "${OTHER_CRIT:=90}"
+: "${POWER_WARN:=880}"  "${POWER_CRIT:=1000}"
+
+SELF=${BASH_SOURCE[0]:-}
+QUIET=0 WATCH=0 DO_IPMI=1 DO_POWER=1 DO_DISKS=1 USE_SUDO=1
+HOSTS=()
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
+CMD_TIMEOUT=30
+STATUS_TAG=(OK WARN CRIT UNKN)
+STATUS_WORD=(OK WARNING CRITICAL UNKNOWN)
+
+# ---------------------------------------------------------------- helpers
+
+die()   { echo "temperature_watchdog: $*" >&2; exit 3; }
+usage() { sed -n '3,/^$/{/^$/d;s/^# \{0,1\}//;p;}' "$SELF"; }
+trim()  { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
+note()  { NOTES+=("$*"); }
+
+# first integer in a string ("18 degrees C" -> 18, " 37.5" -> 37)
+to_int() { [[ $1 =~ ^[[:space:]]*(-?[0-9]+) ]] && echo "${BASH_REMATCH[1]}"; }
+sane()   { (( $1 > -40 && $1 < 150 )); }
+
+# read a sysfs millidegree file -> whole degrees
+read_mc() {
+    local v
+    v=$(cat "$1" 2>/dev/null) || return 1
+    [[ $v =~ ^-?[0-9]+$ ]] || return 1
+    v=$(( v / 1000 ))
+    sane "$v" || return 1
+    echo "$v"
+}
+
+# lower threshold $1 to sensor limit $2 if that limit is sensible and lower
+min_limit() { if (( $2 > 0 && $2 < $1 )); then echo "$2"; else echo "$1"; fi; }
+
+if command -v timeout >/dev/null 2>&1; then TMO=(timeout "$CMD_TIMEOUT"); else TMO=(); fi
+
+# run a command as root: directly if we are root, via passwordless sudo, or fail
+priv() {
+    if (( EUID == 0 )); then
+        "${TMO[@]}" "$@"
+    elif (( USE_SUDO )) && command -v sudo >/dev/null 2>&1; then
+        "${TMO[@]}" sudo -n "$@"
+    else
+        return 126
+    fi
+}
+
+# severity order for combining exit codes: OK < UNKNOWN < WARNING < CRITICAL
+sev()   { case $1 in 0) echo 0 ;; 3) echo 1 ;; 1) echo 2 ;; *) echo 3 ;; esac; }
+worse() { if (( $(sev "$2") > $(sev "$1") )); then echo "$2"; else echo "$1"; fi; }
+
+reset_counts() {
+    HOST_STATUS=0 N_SENSORS=0 N_WARN=0 N_CRIT=0 HOT_T=-999 HOT_NAME="" SEEN_NVME=0
+    N_POWER=0 P_WARN=0 P_CRIT=0 POWER_W="" POWER_MAX="" BMC_STATE=""
+    NOTES=()
+}
+
+# report one power/PSU line: ST KIND NAME VALUE_TEXT  (counted apart from temperatures)
+power_line() {
+    local st=$1 kind=$2 name=$3 val=$4
+    N_POWER=$(( N_POWER + 1 ))
+    (( st == 1 )) && P_WARN=$(( P_WARN + 1 ))
+    (( st == 2 )) && P_CRIT=$(( P_CRIT + 1 ))
+    (( st > HOST_STATUS )) && HOST_STATUS=$st
+    if (( QUIET )); then
+        (( st > 0 )) && printf '%s  %-4s  %-7s %-34s %s\n' "$HOST" "${STATUS_TAG[st]}" "$kind" "$name" "$val"
+    else
+        printf '  %-4s  %-7s %-34s %s\n' "${STATUS_TAG[st]}" "$kind" "$name" "$val"
+    fi
+    return 0
+}
+
+# informational line, full report only
+info_line() { (( QUIET )) || printf '  %-4s  %-7s %-34s %s\n' INFO "$1" "$2" "$3"; }
+
+# BMC usable on this host? decided once per run; notes why not
+bmc_ready() {
+    if [[ -z $BMC_STATE ]]; then
+        BMC_STATE=no
+        if ! command -v ipmitool >/dev/null 2>&1; then
+            note "ipmi: ipmitool not installed"
+        elif [[ ! -e /dev/ipmi0 && ! -e /dev/ipmi/0 && ! -e /dev/ipmidev/0 ]]; then
+            note "ipmi: no local BMC device (no BMC, or modules ipmi_si/ipmi_devintf not loaded)"
+        else
+            BMC_STATE=yes
+            sdr_cache
+        fi
+    fi
+    [[ $BMC_STATE == yes ]]
+}
+
+# Every "ipmitool sdr type X" re-reads the BMC's sensor definitions (~1.3 s each on
+# the R630). Dump them once per process and pass -S; readings stay live.
+# If the dump fails (e.g. no sudo), ipmitool runs uncached and check_ipmi reports why.
+IPMI_S=() SDR_DIR=""
+sdr_cache() {
+    (( DO_POWER )) || return 0                 # one SDR query: caching would cost more than it saves
+    [[ -n $SDR_DIR ]] && return 0
+    SDR_DIR=$(mktemp -d 2>/dev/null) || { SDR_DIR=""; return 0; }
+    trap 'rm -rf "$SDR_DIR"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+    if priv ipmitool sdr dump "$SDR_DIR/sdr" >/dev/null 2>&1 </dev/null && [[ -s $SDR_DIR/sdr ]]; then
+        IPMI_S=(-S "$SDR_DIR/sdr")
+    fi
+}
+ipmi() { priv ipmitool "${IPMI_S[@]}" "$@"; }
+
+bmc_floor() { case $1 in ok) echo 0 ;; nc) echo 1 ;; cr|nr) echo 2 ;; *) return 1 ;; esac; }
+
+# check KIND NAME TEMP WARN CRIT [MIN_STATUS]
+check() {
+    local kind=$1 name=$2 t=$3 w=$4 c=$5 st=${6:-0}
+    if (( t >= c )); then st=2; elif (( t >= w && st < 1 )); then st=1; fi
+    N_SENSORS=$(( N_SENSORS + 1 ))
+    (( st == 1 )) && N_WARN=$(( N_WARN + 1 ))
+    (( st == 2 )) && N_CRIT=$(( N_CRIT + 1 ))
+    (( st > HOST_STATUS )) && HOST_STATUS=$st
+    if (( t > HOT_T )); then HOT_T=$t HOT_NAME="$kind $name"; fi
+    if (( QUIET )); then
+        (( st > 0 )) && printf '%s  %-4s  %-7s %-34s %4d C  (warn %d, crit %d)\n' \
+            "$HOST" "${STATUS_TAG[st]}" "$kind" "$name" "$t" "$w" "$c"
+    else
+        printf '  %-4s  %-7s %-34s %4d C  (warn %d, crit %d)\n' \
+            "${STATUS_TAG[st]}" "$kind" "$name" "$t" "$w" "$c"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------- sources
+
+check_hwmon() {
+    local h name inp base t label kind w c lim found=0 z
+    declare -A total=() seen=()
+    for h in /sys/class/hwmon/hwmon*; do
+        [[ -r $h/name ]] || continue
+        name=$(cat "$h/name"); total[$name]=$(( ${total[$name]:-0} + 1 ))
+    done
+    for h in /sys/class/hwmon/hwmon*; do
+        [[ -r $h/name ]] || continue
+        name=$(cat "$h/name")
+        local tag=$name
+        if (( total[$name] > 1 )); then tag="$name#${seen[$name]:-0}"; seen[$name]=$(( ${seen[$name]:-0} + 1 )); fi
+        for inp in "$h"/temp*_input "$h"/device/temp*_input; do
+            [[ -r $inp ]] || continue
+            t=$(read_mc "$inp") || continue
+            base=${inp%_input}
+            label=$(cat "${base}_label" 2>/dev/null) || label=${base##*/}
+            case $name in
+                coretemp|k10temp|zenpower|cpu_thermal|cpu-thermal|soc_thermal)
+                           kind=cpu   w=$CPU_WARN   c=$CPU_CRIT ;;
+                nvme)      kind=disk  w=$NVME_WARN  c=$NVME_CRIT; SEEN_NVME=1 ;;
+                drivetemp) kind=disk  w=$DISK_WARN  c=$DISK_CRIT ;;
+                amdgpu|radeon|nouveau)
+                           kind=gpu   w=$GPU_WARN   c=$GPU_CRIT ;;
+                *)         kind=other w=$OTHER_WARN c=$OTHER_CRIT ;;
+            esac
+            lim=$(read_mc "${base}_max")  && w=$(min_limit "$w" "$lim")
+            lim=$(read_mc "${base}_crit") && c=$(min_limit "$c" "$lim")
+            (( w > c )) && w=$c
+            check "$kind" "$tag $label" "$t" "$w" "$c"
+            found=1
+        done
+    done
+
+    # fallback for boxes without hwmon temps (some VMs, ARM boards)
+    if (( ! found )); then
+        for z in /sys/class/thermal/thermal_zone*; do
+            t=$(read_mc "$z/temp") || continue
+            label=$(cat "$z/type" 2>/dev/null) || label=unknown
+            case $label in
+                x86_pkg_temp|*cpu*|*soc*) kind=cpu   w=$CPU_WARN   c=$CPU_CRIT ;;
+                *)                        kind=other w=$OTHER_WARN c=$OTHER_CRIT ;;
+            esac
+            check "$kind" "${z##*/} $label" "$t" "$w" "$c"
+            found=1
+        done
+    fi
+    (( found )) || note "kernel: no hwmon/thermal temperature sensors exposed"
+}
+
+check_ipmi() {
+    (( DO_IPMI )) || return 0
+    bmc_ready || return 0
+    local out
+    if ! out=$(ipmi sdr type temperature 2>&1 </dev/null); then
+        out=${out%%$'\n'*}
+        note "ipmi: cannot read BMC, needs root or passwordless sudo${out:+ ($out)}"
+        BMC_STATE=no
+        return 0
+    fi
+    local n id st ent rd t floor kind w c label
+    while IFS='|' read -r n id st ent rd; do
+        n=$(trim "$n") st=$(trim "$st") ent=$(trim "$ent")
+        [[ $rd == *degrees* ]] || continue          # "No Reading", "Disabled", ...
+        t=$(to_int "$rd") || continue
+        case $st in
+            ok)    floor=0 ;;
+            nc)    floor=1 ;;
+            cr|nr) floor=2 ;;
+            *)     continue ;;
+        esac
+        shopt -s nocasematch
+        if   [[ $n == *inlet* || $n == *ambient* || $n == *intake* ]]; then
+            kind=inlet   w=$INLET_WARN   c=$INLET_CRIT
+        elif [[ $n == *exhaust* || $n == *outlet* ]]; then
+            kind=exhaust w=$EXHAUST_WARN c=$EXHAUST_CRIT
+        elif [[ $ent == 3.* || $n == *cpu* || $n == *proc* ]]; then
+            kind=cpu     w=$CPU_WARN     c=$CPU_CRIT
+        else
+            kind=other   w=$OTHER_WARN   c=$OTHER_CRIT
+        fi
+        shopt -u nocasematch
+        label=$n
+        if [[ $n == Temp ]]; then
+            # Dell names every CPU/board probe just "Temp"; use the IPMI entity instead
+            if [[ $ent == 3.* ]]; then label="CPU ${ent#3.} Temp"; else label="Temp [$ent]"; fi
+        fi
+        check "$kind" "bmc $label" "$t" "$w" "$c" "$floor"
+    done <<<"$out"
+}
+
+# BMC power: total draw (DCMI, else the "Pwr Consumption" SDR), PSU redundancy,
+# and per PSU (IPMI entity 10.N) its state, input current and input voltage.
+check_power() {
+    (( DO_IPMI && DO_POWER )) || return 0
+    bmc_ready || return 0
+    local out k v n id st ent rd floor sdr_w="" sdr_floor=0 state=""
+    local inst="" pmin="" pmax="" pavg=""
+    declare -A ps_state=() ps_floor=() ps_amps=() ps_volts=()
+    local -a ps_ids=()
+
+    # --- total draw
+    out=$(ipmi dcmi power reading 2>/dev/null </dev/null) || out=""
+    while IFS=: read -r k v; do
+        case $(trim "$k") in
+            "Instantaneous power reading")              inst=$(to_int "$v") ;;
+            "Minimum during sampling period")           pmin=$(to_int "$v") ;;
+            "Maximum during sampling period")           pmax=$(to_int "$v") ;;
+            "Average power reading over sample period") pavg=$(to_int "$v") ;;
+            "Power reading state is")                   state=$(trim "$v") ;;
+        esac
+    done <<<"$out"
+
+    # --- SDR: PSU states + redundancy, then currents/watts, then voltages
+    out=$(ipmi sdr type "Power Supply" 2>/dev/null </dev/null) || out=""
+    out+=$'\n'$(ipmi sdr type Current 2>/dev/null </dev/null)
+    out+=$'\n'$(ipmi sdr type Voltage 2>/dev/null </dev/null)
+    local redund="" redund_floor=0
+    while IFS='|' read -r n id st ent rd; do
+        n=$(trim "$n") st=$(trim "$st") ent=$(trim "$ent") rd=$(trim "$rd")
+        [[ -n $n ]] || continue
+        floor=$(bmc_floor "$st") || continue        # ns = not present / no reading
+        if [[ $rd == *Watts ]]; then
+            sdr_w=$(to_int "$rd") sdr_floor=$floor
+        elif [[ $ent == 10.* && $rd == *Amps ]]; then
+            ps_amps[$ent]=${rd% Amps}
+        elif [[ $ent == 10.* && $rd == *Volts ]]; then
+            ps_volts[$ent]=$(to_int "$rd")
+        elif [[ $ent == 10.* && $rd == *[Pp]resence* || $ent == 10.* && $n == Status ]]; then
+            [[ -v ps_state[$ent] ]] || ps_ids+=("$ent")
+            ps_state[$ent]=$rd ps_floor[$ent]=$floor
+        elif [[ $rd == *[Rr]edundan* ]]; then
+            redund=$rd redund_floor=$floor
+        fi
+    done <<<"$out"
+
+    if [[ -n $inst ]]; then
+        [[ -z $state || $state == activated ]] || note "power: BMC power reading state is '$state' (value may be stale)"
+        POWER_W=$inst POWER_MAX=$pmax
+        power_watts "bmc DCMI instantaneous" "$inst" 0
+        [[ -n $pavg ]] && info_line power "bmc DCMI min / avg / max" "${pmin:-?} / $pavg / ${pmax:-?} W  (BMC sampling window)"
+    elif [[ -n $sdr_w ]]; then
+        POWER_W=$sdr_w
+        power_watts "bmc Pwr Consumption" "$sdr_w" "$sdr_floor"
+    else
+        note "power: BMC reports no power reading (no DCMI, no Pwr Consumption sensor)"
+    fi
+
+    if [[ -n $redund ]]; then
+        shopt -s nocasematch
+        st=0
+        [[ $redund == *lost* || $redund == *degraded* || $redund == *non-redundant* ]] && st=1
+        shopt -u nocasematch
+        (( redund_floor > st )) && st=$redund_floor
+        power_line "$st" psu "bmc PS Redundancy" "$redund"
+    fi
+
+    local e label val a vlt
+    for e in "${ps_ids[@]}"; do
+        rd=${ps_state[$e]}
+        shopt -s nocasematch
+        st=0
+        if   [[ $rd == *"failure detected"* ]]; then st=2
+        elif [[ $rd == *"AC lost"* || $rd == *"input lost"* || $rd == *range* ||
+                $rd == *predictive* || $rd == *"config"*"error"* ]]; then st=1
+        fi
+        shopt -u nocasematch
+        (( ${ps_floor[$e]} > st )) && st=${ps_floor[$e]}
+        # "Presence detected, Power Supply AC lost" -> "AC lost"
+        val=${rd#Presence detected}; val=${val#, }; val=${val//Power Supply /}
+        [[ -n $val ]] || val=present
+        a=${ps_amps[$e]:-} vlt=${ps_volts[$e]:-}
+        if [[ -n $a && -n $vlt ]]; then
+            val+=", $a A @ $vlt V (~$(awk -v a="$a" -v v="$vlt" 'BEGIN{printf "%d", a*v+0.5}') W in)"
+        elif [[ -n $a ]]; then
+            val+=", $a A"
+        elif (( st == 0 )); then
+            val+=", no current reading"
+        fi
+        power_line "$st" psu "bmc PSU ${e#10.} [$e]" "$val"
+    done
+    (( ${#ps_ids[@]} )) || [[ -n $redund ]] || note "psu: BMC exposes no power supply sensors"
+}
+
+# power_watts NAME WATTS MIN_STATUS
+power_watts() {
+    local st=$3
+    if (( $2 >= POWER_CRIT )); then st=2; elif (( $2 >= POWER_WARN && st < 1 )); then st=1; fi
+    power_line "$st" power "$1" "$(printf '%4d W  (warn %d, crit %d)' "$2" "$POWER_WARN" "$POWER_CRIT")"
+}
+
+check_disks() {
+    (( DO_DISKS )) || return 0
+    command -v smartctl >/dev/null 2>&1 || { note "disk: smartctl not installed (apt install smartmontools)"; return 0; }
+    local scan
+    scan=$(priv smartctl --scan-open 2>/dev/null </dev/null)
+    if [[ $scan != */dev/* ]]; then
+        note "disk: no devices from smartctl --scan-open (needs root or passwordless sudo)"
+        return 0
+    fi
+    local dev dtype rest info t model w c label found=0
+    while read -r dev _ dtype rest; do
+        [[ $dev == /dev/* ]] || continue
+        [[ $dtype == nvme* ]] && (( SEEN_NVME )) && continue   # already read via hwmon
+        # smartctl's exit code is a bitmask that is often non-zero on healthy disks; ignore it
+        info=$(priv smartctl -i -A -d "$dtype" "$dev" 2>/dev/null </dev/null)
+        t="" model=""
+        IFS=$'\t' read -r t model < <(awk '
+            /^(Device Model|Model Number|Product):/ { m = $0; sub(/^[^:]*:[ \t]*/, "", m) }
+            $1 == "194"                    { t = $10 }
+            $1 == "190" && t == ""         { t = $10 }
+            /^Current Drive Temperature:/  { t = $4 }
+            /^Temperature:/                { t = $2 }
+            END { if (t != "") printf "%s\t%s\n", t, m }' <<<"$info") || true
+        t=$(to_int "$t") || continue
+        sane "$t" && (( t > 0 )) || continue        # RAID virtual disks often report 0 / nothing
+        if [[ $dtype == nvme* || $dev == /dev/nvme* ]]; then
+            w=$NVME_WARN c=$NVME_CRIT
+        else
+            w=$DISK_WARN c=$DISK_CRIT
+        fi
+        label=$dev
+        [[ $dtype == *,* ]] && label=${dtype#*+}    # "sat+megaraid,3" -> "megaraid,3"
+        check disk "$label ${model:0:22}" "$t" "$w" "$c"
+        found=1
+    done <<<"$scan"
+    (( found )) || note "disk: smartctl found devices but none reported a temperature"
+}
+
+check_gpu() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local out idx gname t
+    if ! out=$("${TMO[@]}" nvidia-smi --query-gpu=index,name,temperature.gpu \
+                 --format=csv,noheader,nounits 2>/dev/null </dev/null); then
+        note "gpu: nvidia-smi failed"
+        return 0
+    fi
+    while IFS=',' read -r idx gname t; do
+        t=$(to_int "$t") || continue
+        check gpu "GPU$(trim "$idx") $(trim "$gname")" "$t" "$GPU_WARN" "$GPU_CRIT"
+    done <<<"$out"
+}
+
+# ---------------------------------------------------------------- runners
+
+run_local() {
+    reset_counts
+    HOST=$(hostname 2>/dev/null || uname -n)
+    (( QUIET )) || printf '== %s  %s ==\n' "$HOST" "$(date '+%F %T %Z')"
+    check_hwmon
+    check_ipmi
+    check_power
+    check_disks
+    check_gpu
+    (( N_SENSORS == 0 )) && HOST_STATUS=$(worse "$HOST_STATUS" 3)
+    if (( ! QUIET )); then
+        local n
+        for n in "${NOTES[@]}"; do printf '  --    %s\n' "$n"; done
+    fi
+    local pw=""
+    if (( N_POWER > 0 )); then
+        pw="; power ${POWER_W:-?} W${POWER_MAX:+ (max $POWER_MAX)}, $N_POWER power checks ($P_WARN warn, $P_CRIT crit)"
+    fi
+    if (( N_SENSORS > 0 )); then
+        printf 'RESULT %s: %s - %d sensors (%d warn, %d crit), hottest %d C (%s)%s\n' \
+            "$HOST" "${STATUS_WORD[HOST_STATUS]}" "$N_SENSORS" "$N_WARN" "$N_CRIT" "$HOT_T" "$HOT_NAME" "$pw"
+    else
+        printf 'RESULT %s: %s - no temperature sensors readable%s\n' "$HOST" "${STATUS_WORD[HOST_STATUS]}" "$pw"
+    fi
+    return "$HOST_STATUS"
+}
+
+# copy this script to HOST via stdin, run it there with the same thresholds/options
+run_remote() {
+    local host=$1 v envs="" fwd="" rc
+    for v in "${THRESHOLD_VARS[@]}"; do envs+="$v=${!v} "; done
+    (( QUIET ))    && fwd+=" --quiet"
+    (( DO_IPMI ))  || fwd+=" --no-ipmi"
+    (( DO_POWER )) || fwd+=" --no-power"
+    (( DO_DISKS )) || fwd+=" --no-disks"
+    (( USE_SUDO )) || fwd+=" --no-sudo"
+    ssh "${SSH_OPTS[@]}" "$host" \
+        "t=\$(mktemp) || exit 3; cat >\"\$t\"; env $envs bash \"\$t\"$fwd; rc=\$?; rm -f \"\$t\"; exit \$rc" \
+        <"$SELF"
+    rc=$?
+    if (( rc > 3 )); then
+        printf 'RESULT %s: UNKNOWN - ssh/remote run failed (exit %d)\n' "$host" "$rc"
+        rc=3
+    fi
+    return "$rc"
+}
+
+run_all() {
+    local rc=0 r h
+    if (( ${#HOSTS[@]} == 0 )); then
+        run_local
+        return
+    fi
+    for h in "${HOSTS[@]}"; do
+        run_remote "$h"; r=$?
+        rc=$(worse "$rc" "$r")
+        (( QUIET )) || echo
+    done
+    return "$rc"
+}
+
+# ---------------------------------------------------------------- main
+
+while (( $# )); do
+    case $1 in
+        -q|--quiet)    QUIET=1 ;;
+        -w|--watch)    [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--watch needs a number of seconds"
+                       WATCH=$2; shift ;;
+        -f|--hosts)    [[ -r ${2:-} ]] || die "cannot read hosts file '${2:-}'"
+                       while IFS= read -r line || [[ -n $line ]]; do
+                           line=$(trim "${line%%#*}")
+                           [[ -n $line ]] && HOSTS+=("$line")
+                       done <"$2"
+                       shift ;;
+        --no-ipmi)     DO_IPMI=0 ;;
+        --no-power)    DO_POWER=0 ;;
+        --no-disks)    DO_DISKS=0 ;;
+        --no-sudo)     USE_SUDO=0 ;;
+        -h|--help)     usage; exit 0 ;;
+        --)            shift; HOSTS+=("$@"); break ;;
+        -*)            die "unknown option '$1' (try --help)" ;;
+        *)             HOSTS+=("$1") ;;
+    esac
+    shift
+done
+
+for v in "${THRESHOLD_VARS[@]}"; do
+    [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number (degrees C, or watts for POWER_*) (got '${!v}')"
+done
+if (( ${#HOSTS[@]} > 0 )) && [[ ! -r $SELF ]]; then
+    die "cannot locate own script file to send to remote hosts"
+fi
+
+if (( WATCH )); then
+    while :; do
+        run_all
+        sleep "$WATCH"
+        (( QUIET )) || echo
+    done
+fi
+
+run_all
+exit $?
