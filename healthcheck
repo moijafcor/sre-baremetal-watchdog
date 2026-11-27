@@ -40,6 +40,10 @@
 #       --no-storage    skip storage health checks
 #       --no-security   skip intrusion, SEL and hardware-fingerprint checks
 #       --no-sudo       never call sudo (only unprivileged sources are read)
+#       --log FILE      append this run's readings to FILE as one JSON line (default
+#                       /var/log/healthcheck/readings.jsonl, or $HEALTHCHECK_LOG; the
+#                       default is used only when its directory exists and is writable)
+#       --no-log        do not log this run
 #   -V, --version       print the version
 #   -h, --help          show this help
 #
@@ -81,7 +85,7 @@
 
 set -uo pipefail
 
-HC_VERSION=0.1.0     # sre-baremetal-watchdog release; bump with each tag
+HC_VERSION=0.2.0     # sre-baremetal-watchdog release; bump with each tag
 
 THRESHOLD_VARS=(CPU_WARN CPU_CRIT INLET_WARN INLET_CRIT EXHAUST_WARN EXHAUST_CRIT
                 DISK_WARN DISK_CRIT NVME_WARN NVME_CRIT GPU_WARN GPU_CRIT
@@ -118,6 +122,7 @@ fi
 SELF=${BASH_SOURCE[0]:-}
 QUIET=0 WATCH=0 DO_IPMI=1 DO_POWER=1 DO_COOLING=1 DO_DISKS=1 DO_STORAGE=1 DO_SECURITY=1 USE_SUDO=1 ACCEPT=0
 STATE_DIR=${HEALTHCHECK_STATE:-/var/lib/healthcheck} STATE_SET=${HEALTHCHECK_STATE:+1}
+LOG_FILE=${HEALTHCHECK_LOG:-/var/log/healthcheck/readings.jsonl} LOG_SET=${HEALTHCHECK_LOG:+1} DO_LOG=1
 HOSTS=()
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 CMD_TIMEOUT=30
@@ -181,12 +186,25 @@ reset_counts() {
     HOST_STATUS=0 N_SENSORS=0 N_WARN=0 N_CRIT=0 HOT_T=-999 HOT_NAME="" SEEN_NVME=0
     POWER_W="" POWER_MAX="" BMC_STATE="" CHASSIS="" FAN_OK=()
     G_N=() G_W=() G_C=() FP=() FP_CATS=() BL=() BL_CATS=()
-    G_ORDER=() NOTES=()
+    G_ORDER=() NOTES=() REC=()
 }
 
-# line GROUP ST KIND NAME VALUE  - one power/storage/security check, counted per group
+# rec GROUP STATUS KIND NAME VALUE [NUM UNIT WARN CRIT]  - one reading for the JSON log.
+# Stored as a tab-separated line; log_run turns them into JSON in one awk pass.
+rec() {
+    (( DO_LOG )) || return 0
+    local f=("$@") i
+    for i in 5 6 7 8; do [[ ${f[i]:-} ]] || f[i]=""; done
+    for i in 5 7 8; do [[ ${f[i]} =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || f[i]=""; done
+    for i in "${!f[@]}"; do f[i]=${f[i]//[[:cntrl:]]/ }; done
+    REC+=("$(IFS=$'\t'; echo "${f[*]:0:9}")")
+}
+
+# line GROUP ST KIND NAME VALUE [NUM UNIT WARN CRIT]  - one power/cooling/storage/security
+# check, counted per group; the optional numbers go to the readings log
 line() {
     local g=$1 st=$2 kind=$3 name=$4 val=$5
+    rec "$g" "${STATUS_TAG[st]}" "$kind" "$name" "$val" "${6:-}" "${7:-}" "${8:-}" "${9:-}"
     if [[ ! -v G_N[$g] ]]; then G_N[$g]=0 G_W[$g]=0 G_C[$g]=0; G_ORDER+=("$g"); fi
     G_N[$g]=$(( ${G_N[$g]} + 1 ))
     (( st == 1 )) && G_W[$g]=$(( ${G_W[$g]} + 1 ))
@@ -210,8 +228,11 @@ sec_line() {
     fi
 }
 
-# informational line, full report only
-info_line() { (( QUIET )) || printf '  %-4s  %-7s %-34s %s\n' INFO "$1" "$2" "$3"; }
+# informational line, full report only: KIND NAME VALUE [NUM UNIT]
+info_line() {
+    rec info INFO "$1" "$2" "$3" "${4:-}" "${5:-}"
+    (( QUIET )) || printf '  %-4s  %-7s %-34s %s\n' INFO "$1" "$2" "$3"
+}
 
 # BMC usable on this host? decided once per run; notes why not
 bmc_ready() {
@@ -262,6 +283,7 @@ check() {
     (( st == 2 )) && N_CRIT=$(( N_CRIT + 1 ))
     (( st > HOST_STATUS )) && HOST_STATUS=$st
     if (( t > HOT_T )); then HOT_T=$t HOT_NAME="$kind $name"; fi
+    rec temps "${STATUS_TAG[st]}" "$kind" "$name" "$t C" "$t" C "$w" "$c"
     if (( QUIET )); then
         (( st > 0 )) && printf '%s  %-4s  %-7s %-34s %4d C  (warn %d, crit %d)\n' \
             "$HOST" "${STATUS_TAG[st]}" "$kind" "$name" "$t" "$w" "$c"
@@ -430,7 +452,8 @@ check_power() {
         [[ -z $state || $state == activated ]] || note "power: BMC power reading state is '$state' (value may be stale)"
         POWER_W=$inst POWER_MAX=$pmax
         power_watts "bmc DCMI instantaneous" "$inst" 0
-        [[ -n $pavg ]] && info_line power "bmc DCMI min / avg / max" "${pmin:-?} / $pavg / ${pmax:-?} W  (BMC sampling window)"
+        [[ -n $pavg ]] && info_line power "bmc DCMI min / avg / max" "${pmin:-?} / $pavg / ${pmax:-?} W  (BMC sampling window)" "$pavg" W
+        [[ -n $pmax ]] && rec power INFO power "bmc DCMI max" "$pmax W" "$pmax" W
     elif [[ -n $sdr_w ]]; then
         POWER_W=$sdr_w
         power_watts "bmc Pwr Consumption" "$sdr_w" "$sdr_floor"
@@ -447,7 +470,7 @@ check_power() {
         power_line "$st" psu "bmc PS Redundancy" "$redund"
     fi
 
-    local e val a vlt
+    local e val a vlt pw
     for e in "${ps_ids[@]}"; do
         rd=${ps_state[$e]}
         shopt -s nocasematch
@@ -461,9 +484,10 @@ check_power() {
         # "Presence detected, Power Supply AC lost" -> "AC lost"
         val=${rd#Presence detected}; val=${val#, }; val=${val//Power Supply /}
         [[ -n $val ]] || val=present
-        a=${ps_amps[$e]:-} vlt=${ps_volts[$e]:-}
+        a=${ps_amps[$e]:-} vlt=${ps_volts[$e]:-} pw=${ps_watts[$e]:-}
         if [[ -n $a && -n $vlt ]]; then
-            val+=", $a A @ $vlt V (~$(awk -v a="$a" -v v="$vlt" 'BEGIN{printf "%d", a*v+0.5}') W in)"
+            pw=$(awk -v a="$a" -v v="$vlt" 'BEGIN{printf "%d", a*v+0.5}')
+            val+=", $a A @ $vlt V (~$pw W in)"
         elif [[ -n $a ]]; then
             val+=", $a A"
         elif [[ -n ${ps_watts[$e]:-} ]]; then
@@ -471,7 +495,7 @@ check_power() {
         elif (( st == 0 )); then
             val+=", no current reading"
         fi
-        power_line "$st" psu "bmc PSU ${e#10.} [$e]" "$val"
+        power_line "$st" psu "bmc PSU ${e#10.} [$e]" "$val" "$pw" W
     done
     (( ${#ps_ids[@]} )) || [[ -n $redund ]] || note "psu: BMC exposes no power supply sensors"
 }
@@ -480,7 +504,7 @@ check_power() {
 power_watts() {
     local st=$3
     if (( $2 >= POWER_CRIT )); then st=2; elif (( $2 >= POWER_WARN && st < 1 )); then st=1; fi
-    power_line "$st" power "$1" "$(printf '%4d W  (warn %d, crit %d)' "$2" "$POWER_WARN" "$POWER_CRIT")"
+    power_line "$st" power "$1" "$(printf '%4d W  (warn %d, crit %d)' "$2" "$POWER_WARN" "$POWER_CRIT")" "$2" W "$POWER_WARN" "$POWER_CRIT"
 }
 
 # ---------------------------------------------------------------- cooling
@@ -507,16 +531,19 @@ check_cooling() {
         val=$rd
         [[ $val =~ ^([0-9.]+)\ percent(.*)$ ]] && val="$(printf '%.0f' "${BASH_REMATCH[1]}")%${BASH_REMATCH[2]}"
         val=${val//Transition to /}
+        local fx="" fu=""
+        if [[ $rd =~ ^([0-9.]+)\ (RPM|percent) ]]; then fx=${BASH_REMATCH[1]}; fu=${BASH_REMATCH[2]/percent/%}; fi
         if [[ $rd == *[Rr]edundan* ]]; then
             line cooling "$st" fan "bmc $n" "$val"
         else
             # keep healthy fans to one summary line; show each fan that is not OK
-            if (( st > 0 )); then line cooling "$st" fan "bmc $n" "$val"
-            else num=$(( num + 1 )); FAN_OK+=("$n $val"); fi
+            if (( st > 0 )); then line cooling "$st" fan "bmc $n" "$val" "$fx" "$fu"
+            else num=$(( num + 1 )); FAN_OK+=("$n $val"); rec cooling OK fan "bmc $n" "$val" "$fx" "$fu"; fi
         fi
     done <<<"$out"
     if (( num )); then
-        line cooling 0 fan "bmc fans OK" "$num: $(short "$(printf '%s; ' "${FAN_OK[@]}")" 70)"
+        (( QUIET )) || printf '  %-4s  %-7s %-34s %s\n' OK fan "bmc fans OK" "$num: $(short "$(printf '%s; ' "${FAN_OK[@]}")" 70)"
+        G_N[cooling]=$(( ${G_N[cooling]:-0} + 1 )); [[ " ${G_ORDER[*]} " == *" cooling "* ]] || { G_W[cooling]=0 G_C[cooling]=0; G_ORDER+=(cooling); }
     fi
 }
 
@@ -672,7 +699,7 @@ smart_line() {
     else
         detail+=", no bad sectors/errors"
     fi
-    line storage "$st" smart "$1" "$(short "$detail" 80)"
+    line storage "$st" smart "$1" "$(short "$detail" 80)" "${life:-}" "${life:+%}"
 }
 
 # ---------------------------------------------------------------- storage
@@ -735,9 +762,9 @@ check_storage() {
         hits=$(grep -E -i 'megaraid_sas.*\b(degraded|offline|failed|fault|faulty|predictive|rebuild)\b|I/O error|critical medium error|Medium Error|EXT4-fs error|EXT4-fs warning.*(error|corrupt)|XFS.*(corrupt|metadata I/O error|Internal error)|BTRFS (error|critical)|Remounting filesystem read-only' <<<"$klog")
         if [[ -n $hits ]]; then
             n=$(wc -l <<<"$hits"); last=$(tail -1 <<<"$hits"); last=${last#*kernel: }; last=${last#\[*\] }
-            line storage 1 kernel "disk/RAID errors, $ksrc" "$n lines, last: $(short "$last" 60)"
+            line storage 1 kernel "disk/RAID errors, $ksrc" "$n lines, last: $(short "$last" 60)" "$n" lines
         else
-            line storage 0 kernel "disk/RAID errors, $ksrc" "none"
+            line storage 0 kernel "disk/RAID errors, $ksrc" "none" 0 lines
         fi
     else
         note "storage: kernel log not readable (dmesg / journalctl -k), disk/RAID errors not checked"
@@ -749,7 +776,12 @@ check_storage() {
     while read -r src size used avail pct mnt; do
         [[ $pct == *% ]] && ipct[$mnt]=${pct%\%}
     done < <(df -Pi 2>/dev/null | tail -n +2)
-    while read -r mnt v; do opts[$mnt]=$v; done < <(findmnt -rn -o TARGET,OPTIONS 2>/dev/null)
+    # mount options as the host sees them (PID 1's namespace): a sandboxed run, e.g.
+    # under systemd ProtectSystem=, would otherwise see every filesystem read-only
+    local mopts
+    mopts=$(findmnt -rn -o TARGET,OPTIONS --task 1 2>/dev/null) && [[ -n $mopts ]] ||
+        mopts=$(findmnt -rn -o TARGET,OPTIONS 2>/dev/null)
+    while read -r mnt v; do opts[$mnt]=$v; done <<<"$mopts"
     # fstab mount points and their options: a mount that should be writable but is
     # read-only (e.g. ext4 errors=remount-ro fired) is CRIT; read-only images that are
     # not in fstab (snaps, WSL driver/header mounts) are full by design and skipped
@@ -775,7 +807,8 @@ check_storage() {
         [[ $ip =~ ^[0-9]+$ ]] && v+=", inodes ${ip}%"
         v+="  (warn $FS_WARN, crit $FS_CRIT)"
         if (( ro )); then st=2; v="READ-ONLY (should be read-write), $v"; fi
-        line storage "$st" fs "$mnt" "$v"
+        line storage "$st" fs "$mnt" "$v" "$pct" % "$FS_WARN" "$FS_CRIT"
+        [[ $ip =~ ^[0-9]+$ ]] && rec storage "${STATUS_TAG[st]}" inodes "$mnt" "${ip}% inodes used" "$ip" % "$FS_WARN" "$FS_CRIT"
     done < <(df -PT 2>/dev/null | tail -n +2)
 
     # ext4 error counters (persist in the superblock until fsck clears them)
@@ -787,7 +820,7 @@ check_storage() {
         if [[ $cnt =~ ^[0-9]+$ ]] && (( cnt > 0 )); then
             first=$(cat "${d%/errors_count}/first_error_time" 2>/dev/null)
             [[ $first =~ ^[0-9]+$ ]] && (( first > 0 )) && first=$(date -u -d "@$first" '+%F %T UTC' 2>/dev/null)
-            line storage 1 fs "ext4 errors on $n" "$cnt recorded, first ${first:-unknown} (run fsck at next maintenance)"
+            line storage 1 fs "ext4 errors on $n" "$cnt recorded, first ${first:-unknown} (run fsck at next maintenance)" "$cnt" errors
         else
             ok_devs+=("$n")
         fi
@@ -1099,10 +1132,56 @@ check_security() {
     fi
 }
 
+# ---------------------------------------------------------------- readings log
+
+# Append this run as one JSON line: host, time, version, verdict, every reading, notes.
+# The default log is written only if its directory exists (the Ansible role creates it);
+# an explicit --log / HEALTHCHECK_LOG that cannot be written is reported.
+log_run() {
+    (( DO_LOG )) || return 0
+    local dir=${LOG_FILE%/*} n json
+    [[ $dir == "$LOG_FILE" ]] && dir=.
+    if [[ ! -d $dir ]]; then
+        [[ -n $LOG_SET ]] && note "log: directory $dir does not exist, readings not logged"
+        return 0
+    fi
+    if [[ ! -w $dir && ! -w $LOG_FILE ]] || [[ -e $LOG_FILE && ! -w $LOG_FILE ]]; then
+        note "log: cannot write $LOG_FILE, readings not logged"
+        return 0
+    fi
+    json=$({
+        printf 'H\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u '+%FT%TZ')" "${HOST//[[:cntrl:]]/ }" "$HC_VERSION" \
+            "${STATUS_WORD[HOST_STATUS]}" "$HOST_STATUS" "$(( SECONDS - RUN_START ))" "${VENDOR//[[:cntrl:]]/ }"
+        (( ${#REC[@]} )) && printf '%s\n' "${REC[@]}"
+        for n in "${NOTES[@]}"; do printf 'N\t%s\n' "${n//[[:cntrl:]]/ }"; done
+    } | awk -F'\t' '
+        function e(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return "\"" s "\"" }
+        $1 == "H" { h = "{\"ts\":" e($2) ",\"host\":" e($3) ",\"version\":" e($4) ",\"status\":" e($5) \
+                        ",\"exit\":" ($6 + 0) ",\"seconds\":" ($7 + 0) ",\"vendor\":" e($8); next }
+        $1 == "N" { notes = notes (notes == "" ? "" : ",") e($2); next }
+        {
+            r = "{\"group\":" e($1) ",\"status\":" e($2) ",\"kind\":" e($3) ",\"name\":" e($4) ",\"value\":" e($5)
+            if ($6 != "") r = r ",\"num\":" ($6 + 0)
+            if ($7 != "") r = r ",\"unit\":" e($7)
+            if ($8 != "") r = r ",\"warn\":" ($8 + 0)
+            if ($9 != "") r = r ",\"crit\":" ($9 + 0)
+            checks = checks (checks == "" ? "" : ",") r "}"
+        }
+        END { printf "%s,\"checks\":[%s],\"notes\":[%s]}\n", h, checks, notes }')
+    # new files are 0640; one line per run, appended under a lock when flock exists
+    if command -v flock >/dev/null 2>&1; then
+        ( umask 027; { flock -w 5 9; printf '%s\n' "$json" >&9; } 9>>"$LOG_FILE" ) 2>/dev/null ||
+            note "log: could not append to $LOG_FILE"
+    else
+        ( umask 027; printf '%s\n' "$json" >>"$LOG_FILE" ) 2>/dev/null || note "log: could not append to $LOG_FILE"
+    fi
+}
+
 # ---------------------------------------------------------------- runners
 
 run_local() {
     reset_counts
+    RUN_START=$SECONDS
     HAVE_ACK=0 SEL_OK=0
     HOST=$(hostname 2>/dev/null || uname -n)
     (( QUIET )) || printf '== %s  %s ==\n' "$HOST" "$(date '+%F %T %Z')"
@@ -1115,6 +1194,7 @@ run_local() {
     check_gpu
     check_security
     (( N_SENSORS == 0 )) && HOST_STATUS=$(worse "$HOST_STATUS" 3)
+    log_run
     if (( ! QUIET )); then
         local n
         for n in "${NOTES[@]}"; do printf '  --    %s\n' "$n"; done
@@ -1149,6 +1229,8 @@ run_remote() {
     (( DO_STORAGE ))  || fwd+=" --no-storage"
     (( DO_SECURITY )) || fwd+=" --no-security"
     (( USE_SUDO ))    || fwd+=" --no-sudo"
+    (( DO_LOG ))      || fwd+=" --no-log"
+    [[ -n $LOG_SET ]] && (( DO_LOG )) && fwd+=" --log $(printf '%q' "$LOG_FILE")"
     ssh "${SSH_OPTS[@]}" "$host" \
         "t=\$(mktemp) || exit 3; cat >\"\$t\"; env $envs bash \"\$t\"$fwd; rc=\$?; rm -f \"\$t\"; exit \$rc" \
         <"$SELF"
@@ -1197,6 +1279,9 @@ while (( $# )); do
         --no-storage)  DO_STORAGE=0 ;;
         --no-security) DO_SECURITY=0 ;;
         --no-sudo)     USE_SUDO=0 ;;
+        --log)         [[ -n ${2:-} ]] || die "--log needs a file"
+                       LOG_FILE=$2 LOG_SET=1; shift ;;
+        --no-log)      DO_LOG=0 ;;
         -h|--help)     usage; exit 0 ;;
         -V|--version)  echo "healthcheck $HC_VERSION (sre-baremetal-watchdog)"; exit 0 ;;
         --)            shift; HOSTS+=("$@"); break ;;

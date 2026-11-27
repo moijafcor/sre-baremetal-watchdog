@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0 - 2026-11-27
+
+- **Readings log:** every run appends one JSON line to
+  `/var/log/healthcheck/readings.jsonl` (when that directory exists and is writable):
+  host, time, version, verdict, duration, and every reading with status, value, and
+  where it applies a number, unit and thresholds (temperatures, watts, fan RPM / %,
+  filesystem and inode %, SSD life, kernel error lines, ext4 error counts). Appended
+  under `flock`; new files are `0640`. JSON is built in one awk pass (gawk and mawk
+  give identical output).
+- `--log FILE` / `HEALTHCHECK_LOG`, `--no-log`; multi-host mode passes both on.
+- Each healthy fan is logged individually (the report still shows one summary line).
+
 ## v0.1.0 - 2026-11-27
 
 First release as its own repository. History before this was in the ansible-playbooks

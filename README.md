@@ -120,6 +120,9 @@ healthcheck [options] [host ...]
       --no-storage    skip storage health checks
       --no-security   skip intrusion, SEL and hardware-fingerprint checks
       --no-sudo       never call sudo (only unprivileged sources are read)
+      --log FILE      append this run's readings to FILE as one JSON line (default
+                      /var/log/healthcheck/readings.jsonl, or $HEALTHCHECK_LOG)
+      --no-log        do not log this run
   -V, --version       print the version
   -h, --help          show built-in help
 ```
@@ -287,13 +290,64 @@ What it cannot do:
 - A part swapped for one with the same serial (or one that reports none) is not seen.
 - It only looks when it runs.
 
+### Readings log
+
+Every run appends **one JSON line** to `/var/log/healthcheck/readings.jsonl`: when, which
+host, the verdict, and every reading with its status, value and, where there is one, a
+number, unit and thresholds. That is the host's own history of temperatures, watts, fan
+speeds, disk use, SSD life, error counts, and every WARN/CRIT it has seen.
+
+- The default log is written only when `/var/log/healthcheck` exists and is writable;
+  the Ansible role creates it (owned by the operator user, `0750`), pre-creates the file
+  (`0640`) and rotates it with logrotate. Hosts without it are not logged, silently.
+- `--log FILE` (or `HEALTHCHECK_LOG`) picks another file and reports when it cannot
+  write it; `--no-log` skips one run. Every run logs, whoever starts it: an operator,
+  the agent, the role's systemd timer, or a multi-host run (it logs on each remote host).
+- Lines are appended under `flock`, so concurrent runs do not interleave.
+- Size: about 5-12 KB per run on the tested servers (~1 MB a day at one run per 15 min).
+
+One line, shortened:
+
+```json
+{"ts":"2026-11-27T19:02:11Z","host":"host1","version":"0.2.0","status":"WARNING","exit":1,"seconds":15,"vendor":"HP",
+ "checks":[
+  {"group":"temps","status":"OK","kind":"inlet","name":"bmc 01-Inlet Ambient","value":"14 C","num":14,"unit":"C","warn":35,"crit":42},
+  {"group":"power","status":"OK","kind":"power","name":"bmc DCMI instantaneous","value":" 109 W  (warn 880, crit 1000)","num":109,"unit":"W","warn":880,"crit":1000},
+  {"group":"cooling","status":"WARN","kind":"fan","name":"bmc Fan 1","value":"19%, Degraded","num":18.82,"unit":"%"},
+  {"group":"storage","status":"WARN","kind":"smart","name":"cciss,0 HITACHI HCBRE0900GBAS1","value":"OK: grown 565"},
+  {"group":"storage","status":"OK","kind":"fs","name":"/","value":" 73% used, 217 GiB free, inodes 1%  (warn 85, crit 95)","num":73,"unit":"%","warn":85,"crit":95}],
+ "notes":["raid: the OS cannot see a logical disk's RAID state ..."]}
+```
+
+| Field | Meaning |
+|---|---|
+| `ts`, `host`, `version`, `vendor` | when (UTC), where, which healthcheck release, hardware vendor |
+| `status`, `exit` | the run's verdict and exit code |
+| `seconds` | how long the run took |
+| `checks[].group` | `temps`, `power`, `cooling`, `storage`, `security`, `hardware`, or `info` (context, never judged) |
+| `checks[].status` | `OK`, `WARN`, `CRIT` or `INFO` |
+| `checks[].kind`, `.name`, `.value` | as in the report |
+| `checks[].num`, `.unit`, `.warn`, `.crit` | the reading as a number, and the thresholds it was judged against, where they apply |
+| `notes` | the `--` lines: sources skipped and why |
+
+`name` is stable from run to run, so a sensor's history is `(host, group, kind, name)`:
+
+```bash
+# inlet temperature over time
+jq -r 'select(.checks) | .ts as $t | .checks[] | select(.kind=="inlet") | "\($t) \(.num)"' /var/log/healthcheck/readings.jsonl
+
+# every run that was not OK, and why
+jq -c 'select(.status!="OK") | {ts, status, bad: [.checks[] | select(.status=="WARN" or .status=="CRIT") | .name]}' /var/log/healthcheck/readings.jsonl
+```
+
 ### Running it from an agent or monitoring
 
 - **Exit code** is the verdict: 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN (also SSH failure
   in multi-host mode). With several hosts it returns the worst.
 - **`-q`** prints only the lines that are not OK, each prefixed with the hostname, then
   one `RESULT host: STATUS - ...` line per host. That is stable to parse; the full
-  report's layout is for people. (A `--json` output is on the roadmap.)
+  report's layout is for people. For structured data, read the run's line in the
+  readings log.
 - **Do not let the agent run `--accept`.** Accepting hardware changes is a human
   decision; an agent that can accept could approve tampering. Run the installed
   `/usr/local/sbin/healthcheck` through a sudoers rule that allows exactly that command
@@ -364,7 +418,7 @@ RESULT host1: WARNING - 52 sensors (...); power 116 W (max 169), 4 checks (...);
 
 ### Roadmap
 
-- `--json` output with a stable ID per check, for agents and dashboards
+- `--json` on stdout (the readings log already holds the same JSON per run)
 - Detect full power losses from the OS boot history and the BMC's "Last Power Event"
   (today only PSU AC-lost events in the SEL hint at them)
 - RAID virtual-disk state through `perccli64` / `ssacli` / `storcli64` when installed
