@@ -6,19 +6,25 @@ works both by hand and from cron or monitoring.
 
 | Script | What it checks |
 |---|---|
-| [`temperature_watchdog`](#temperature_watchdog) | CPU, iDRAC/BMC (inlet/exhaust), disk and GPU temperatures, plus power draw (watts) and PSU health |
+| [`healthcheck`](#healthcheck) | CPU, iDRAC/BMC (inlet/exhaust), disk and GPU temperatures, plus power draw (watts) and PSU health |
 
 Location: `alphadovotica:/home/ubuntu/watchdogs.d/`
 
+Source of truth: `dovoticaansibleplaybooks/servers/alphadovotica/files/watchdogs.d/` in the
+ansible-playbooks repo, deployed by `init.yml` (`--tags watchdogs`). Edit it there; edits
+made on the host are overwritten on the next run.
+
 ---
 
-## temperature_watchdog
+## healthcheck
+
+Called `temperature_watchdog` until 2026-11-27, renamed once it also checked power and PSUs.
 
 ### TL;DR
 
 ```bash
-~/watchdogs.d/temperature_watchdog          # full report for this machine
-~/watchdogs.d/temperature_watchdog -q       # only problems + one RESULT line
+~/watchdogs.d/healthcheck          # full report for this machine
+~/watchdogs.d/healthcheck -q       # only problems + one RESULT line
 ```
 
 Look at the last line:
@@ -54,7 +60,7 @@ deletes it on exit, Ctrl-C or SIGTERM. Readings are still live; only the list is
 ### Options
 
 ```
-temperature_watchdog [options] [host ...]
+healthcheck [options] [host ...]
 
   no host            check this machine
   host ...           run on each host over SSH and collect the results
@@ -73,23 +79,23 @@ temperature_watchdog [options] [host ...]
 
 ```bash
 # Is anything hot right now?
-~/watchdogs.d/temperature_watchdog -q
+~/watchdogs.d/healthcheck -q
 
 # Watch it live while you fix a fan or the AC (Ctrl-C to stop)
-~/watchdogs.d/temperature_watchdog -q -w 30
+~/watchdogs.d/healthcheck -q -w 30
 
 # Check several servers from one place
-~/watchdogs.d/temperature_watchdog -q alphadovotica otherhost 10.10.0.50
+~/watchdogs.d/healthcheck -q alphadovotica otherhost 10.10.0.50
 
 # Check a list of servers
 cat > ~/watchdogs.d/hosts.txt <<'EOF'
 alphadovotica
 # otherhost      <- commented out
 EOF
-~/watchdogs.d/temperature_watchdog -q -f ~/watchdogs.d/hosts.txt
+~/watchdogs.d/healthcheck -q -f ~/watchdogs.d/hosts.txt
 
 # Stricter inlet alert just for this run
-INLET_WARN=28 INLET_CRIT=32 ~/watchdogs.d/temperature_watchdog -q
+INLET_WARN=28 INLET_CRIT=32 ~/watchdogs.d/healthcheck -q
 ```
 
 ### Checking other hosts
@@ -212,13 +218,13 @@ RESULT alphadovotica: WARNING - 24 sensors (0 warn, 0 crit), hottest 37 C (...);
 
 ```cron
 # every 10 min: append problems to a log (quiet mode prints nothing per sensor when all is OK)
-*/10 * * * * /home/ubuntu/watchdogs.d/temperature_watchdog -q >> /home/ubuntu/watchdogs.d/temperature.log 2>&1
+*/10 * * * * /home/ubuntu/watchdogs.d/healthcheck -q >> /home/ubuntu/watchdogs.d/healthcheck.log 2>&1
 ```
 
 To alert only on failure, use the exit code:
 
 ```bash
-~/watchdogs.d/temperature_watchdog -q > /tmp/temps.txt || mail -s "HOT: $(hostname)" you@example.com < /tmp/temps.txt
+~/watchdogs.d/healthcheck -q > /tmp/healthcheck.txt || mail -s "HEALTH: $(hostname)" you@example.com < /tmp/healthcheck.txt
 ```
 
 ### Troubleshooting
@@ -245,5 +251,6 @@ To alert only on failure, use the exit code:
 - Fan speed from the iDRAC (`ipmitool sdr type fan`)
 - Read the PSU rating from the FRU (`ipmitool fru`) to set the power thresholds automatically
 - `--json` output for dashboards
-- Other watchdogs in this directory (disk space, RAID health, ...) following the same conventions:
-  readable report, `RESULT` line last, Nagios exit codes, safe without root
+- More checks in `healthcheck` itself (disk space, RAID health, ...), each as its own
+  `check_*` source with a `--no-*` flag, keeping the conventions: readable report,
+  `RESULT` line last, Nagios exit codes, safe without root

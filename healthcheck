@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# temperature_watchdog - quick "is this box cooking?" check.
+# healthcheck - quick "is this box cooking, or losing power?" check.
 #
 # Reads every temperature source it can find and flags anything near its limit:
 #   cpu/other  kernel hwmon sensors (coretemp, k10temp, nvme, drivetemp, ...)
@@ -12,7 +12,7 @@
 #   psu        each PSU's state, current and input voltage, plus PSU redundancy
 #
 # Usage:
-#   temperature_watchdog [options] [host ...]
+#   healthcheck [options] [host ...]
 #
 #   no host    check this machine
 #   host ...   send this script to each host over SSH, run it there, collect results
@@ -28,7 +28,7 @@
 #   -h, --help         show this help
 #
 # Thresholds in degrees C. Override with environment variables,
-# e.g.  INLET_WARN=30 temperature_watchdog host1 host2
+# e.g.  INLET_WARN=30 healthcheck host1 host2
 #   CPU_WARN=80      CPU_CRIT=90      (lowered further if the sensor reports its own limits)
 #   INLET_WARN=35    INLET_CRIT=42
 #   EXHAUST_WARN=60  EXHAUST_CRIT=70
@@ -70,7 +70,7 @@ STATUS_WORD=(OK WARNING CRITICAL UNKNOWN)
 
 # ---------------------------------------------------------------- helpers
 
-die()   { echo "temperature_watchdog: $*" >&2; exit 3; }
+die()   { echo "healthcheck: $*" >&2; exit 3; }
 usage() { sed -n '3,/^$/{/^$/d;s/^# \{0,1\}//;p;}' "$SELF"; }
 trim()  { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
 note()  { NOTES+=("$*"); }
