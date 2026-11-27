@@ -1,72 +1,102 @@
-# watchdogs.d
+# sre-baremetal-watchdog
 
-Small, dependency-free scripts for checking a server's health quickly in an emergency.
-Each one prints a readable report and exits with a Nagios-style status code, so it
-works both by hand and from cron or monitoring.
+Small, dependency-free health and tamper checks for bare-metal servers, for SRE use in
+an emergency and for unattended runs by an agent or monitoring. Each tool prints a
+readable report and exits with a Nagios-style status code.
 
-| Script | What it checks |
+| Tool | What it checks |
 |---|---|
-| [`healthcheck`](#healthcheck) | Temperatures, power and PSUs, disks/RAID/filesystems, and physical tampering (cover openings, drive swaps, hardware changes) |
+| [`healthcheck`](#healthcheck) | Temperatures, power and PSUs, fans, disks / RAID / filesystems, and physical tampering (cover openings, drive swaps, hardware changes) |
 
-Location: `alphadovotica:/home/ubuntu/watchdogs.d/`
+It is one `bash` script with no dependencies beyond standard Linux tools; each optional
+source (`ipmitool`, `smartmontools`, ...) is skipped cleanly when missing.
 
-Source of truth: `dovoticaansibleplaybooks/servers/alphadovotica/files/watchdogs.d/` in the
-ansible-playbooks repo, deployed by `init.yml` (`--tags watchdogs`). Edit it there; edits
-made on the host are overwritten on the next run.
+## Tested hardware
+
+| Server | BMC | Storage | OS | Result |
+|---|---|---|---|---|
+| Dell PowerEdge R630 | iDRAC 8 (fw 2.70) | PERC H730P Mini (`megaraid,N`) | Ubuntu 26.04 | all sections |
+| HPE ProLiant DL360e Gen8 | iLO 4 | Smart Array Gen8 (`cciss,N`) | Ubuntu 22.04 | all sections; no intrusion sensor (needs HPE's optional kit) |
+| HP ProLiant DL360 G6 | iLO 2 | Smart Array G6 (`cciss,N`) | Ubuntu 18.04 | temps, storage, fingerprint; BMC sections need `ipmitool` installed |
+
+Other vendors that expose standard IPMI sensors (Supermicro, Lenovo, ...) should work:
+the checks key on IPMI sensor types and entity IDs, not vendor names. Untested hardware
+may need small parsing fixes; please report the `ipmitool sdr` output that confused it.
+
+## Deploying
+
+The ansible-playbooks repo deploys a **pinned tag** of this repo to each host with the
+`sre_baremetal_watchdog` role (`omnibusansibleplaybooks/sre/roles/sre_baremetal_watchdog`):
+it installs `ipmitool` and `smartmontools`, puts the script at
+`/usr/local/sbin/healthcheck`, and creates the baseline directory `/var/lib/healthcheck`.
+Change the tool here, tag a release, then bump the pinned version in the playbook.
+
+Without Ansible, copying the one file is enough:
+
+```bash
+sudo install -m 0755 healthcheck /usr/local/sbin/healthcheck
+sudo install -d -m 0750 -o "$USER" /var/lib/healthcheck     # for --accept
+```
+
+Or run it on hosts where it is not installed at all; it ships itself over SSH:
+
+```bash
+./healthcheck -q host1 host2
+```
 
 ---
 
 ## healthcheck
 
-Called `temperature_watchdog` until 2026-11-27, renamed once it checked more than
-temperatures. Four sections: **temps**, **power**, **storage**, **security**.
+Five sections: **temps**, **power**, **cooling**, **storage**, **security**. "BMC" below
+means the server's management controller (Dell iDRAC, HPE iLO, ...), read locally over IPMI.
 
 ### TL;DR
 
 ```bash
-~/watchdogs.d/healthcheck            # full report for this machine
-~/watchdogs.d/healthcheck -q         # only problems + one RESULT line
-~/watchdogs.d/healthcheck --accept   # after PLANNED hardware work: record the new baseline
+healthcheck            # full report for this machine
+healthcheck -q         # only problems + one RESULT line
+healthcheck --accept   # after PLANNED hardware work: record the new baseline
 ```
 
 Look at the last line:
 
 ```
-RESULT alphadovotica: OK - 24 sensors (0 warn, 0 crit), hottest 43 C (cpu bmc CPU 1 Temp); power 144 W (max 413), 4 checks (0 warn, 0 crit); storage 10 checks (0 warn, 0 crit); security 13 checks (0 warn, 0 crit)
+RESULT host1: OK - 24 sensors (0 warn, 0 crit), hottest 43 C (cpu bmc CPU 1 Temp); power 144 W (max 413), 4 checks (0 warn, 0 crit); cooling 2 checks (0 warn, 0 crit); storage 10 checks (0 warn, 0 crit); security 13 checks (0 warn, 0 crit)
 ```
 
 `OK` means you can stop worrying. `WARNING` or `CRITICAL` means read the lines marked
-`WARN` or `CRIT` above it. The first part (temperatures) is unchanged from earlier
-versions; each section adds its own `; name N checks (W warn, C crit)` part.
+`WARN` or `CRIT` above it. The first part (temperatures) is always there; each other
+section adds its own `; name N checks (W warn, C crit)` part when it ran.
 
 ### What it reads
 
 | Section | Source | How | Needs root / sudo? |
 |---|---|---|---|
 | temps | CPU cores and packages, NVMe, some GPUs, chipset | kernel sysfs (`/sys/class/hwmon`, fallback `/sys/class/thermal`) | no |
-| temps | iDRAC: **inlet**, **exhaust**, CPU | `ipmitool sdr type temperature` | yes |
-| temps | disks, including drives **behind the PERC** | `smartctl -H -i -A` (handles `megaraid,N`) | yes |
+| temps | BMC: **inlet**, **exhaust**, CPU, board, PSU zones | `ipmitool sdr type temperature` | yes |
+| temps | physical disks, incl. **behind Dell PERC and HPE Smart Array** | `smartctl -H -i -A` (`megaraid,N`, `cciss,N`) | yes |
 | temps | NVIDIA GPUs | `nvidia-smi` (skipped if not installed) | no |
-| power | iDRAC: **total draw** (watts; also min / avg / max) | `ipmitool dcmi power reading`, fallback `Pwr Consumption` sensor | yes |
-| power | iDRAC: **each PSU** (state, current, voltage) and **PSU redundancy** | `ipmitool sdr type "Power Supply"` / `Current` / `Voltage` | yes |
+| power | BMC: **total draw** (watts; also min / avg / max) | `ipmitool dcmi power reading`, fallback a `Watts` sensor | yes |
+| power | BMC: **each PSU** (state, current, voltage or output watts) and **PSU redundancy** | `ipmitool sdr type "Power Supply"` / `Current` / `Voltage` | yes |
+| cooling | BMC: **fans** (RPM or duty %, degraded / failed / stopped) and **fan redundancy** | `ipmitool sdr type Fan` | yes |
 | storage | **SMART health and wear** of every physical disk | same `smartctl` call as the temperature | yes |
-| storage | RAID logical disks as the OS sees them (`sda` = PERC virtual disk) | `lsblk` | no |
-| storage | iDRAC **drive-bay sensors** and the chassis **drive fault** flag | `ipmitool sdr type "Drive Slot / Bay"`, `ipmitool chassis status` | yes |
-| storage | disk / RAID / filesystem **errors in the kernel log** since boot | `journalctl -k -b` | no (`adm` group) |
+| storage | RAID logical disks as the OS sees them (PERC virtual disk, HPE `LOGICAL VOLUME`) | `lsblk` | no |
+| storage | BMC **drive-bay sensors** and the chassis **drive fault** flag | `ipmitool sdr type "Drive Slot / Bay"`, `ipmitool chassis status` | yes |
+| storage | disk / RAID / filesystem **errors in the kernel log**, last `KLOG_HOURS` | `journalctl -k --since`, fallback `dmesg` | no if in `adm` / `systemd-journal` |
 | storage | filesystem **space, inodes, read-only** mounts, **ext4 error counters** | `df`, `findmnt`, `/etc/fstab`, `/sys/fs/ext4/*/errors_count` | no |
-| security | **chassis cover** open right now | iDRAC `Intrusion` sensor, `chassis status` | yes |
-| security | **new SEL events** since the baseline: cover opened, drive pulled/inserted, PSU/DIMM removed, full power loss, SEL cleared | `ipmitool sel elist` | yes |
+| security | **chassis cover** open right now (where an intrusion sensor is fitted) | BMC `Intrusion` sensor, `chassis status` | yes |
+| security | **new SEL events** since the baseline | `ipmitool sel elist` | yes |
 | security | **hardware fingerprint** vs the baseline | `dmidecode`, `ipmitool fru` / `mc info`, `smartctl`, `lspci -n`, `ethtool -P`, `lsusb` | mostly yes |
 
 Without root, the script uses passwordless `sudo -n`. It never prompts for a password.
 If neither works, it skips what needs it, prints a `--` line saying why, and still
 reports the rest.
 
-On alphadovotica (Dell PowerEdge R630, PERC H730P Mini, 2 sockets) a full run takes
-about 4-5 seconds. Each `ipmitool sdr ...` / `sel elist` call normally re-reads the
-iDRAC's sensor list (~1.3 s), so the script dumps that list once to a private temp dir
-(`ipmitool sdr dump`, then `-S`) and deletes it on exit, Ctrl-C or SIGTERM. Readings are
-still live; only the list is cached.
+A full run takes 2-16 s on the tested servers (the iLO 4 is the slowest BMC). Each
+`ipmitool sdr ...` / `sel elist` call normally re-reads the BMC's sensor list (1-2.5 s),
+so the script dumps that list once to a private temp dir (`ipmitool sdr dump`, then
+`-S`) and deletes it on exit, Ctrl-C or SIGTERM. Readings are still live.
 
 ### Options
 
@@ -83,12 +113,14 @@ healthcheck [options] [host ...]
                       current hardware fingerprint and SEL position as the baseline
       --state-dir DIR where the baseline is kept (default /var/lib/healthcheck,
                       or $HEALTHCHECK_STATE)
-      --no-ipmi       skip all iDRAC/BMC sources
+      --no-ipmi       skip all BMC sources
       --no-power      skip power draw and PSU checks
+      --no-cooling    skip fan checks
       --no-disks      skip smartctl (disk temps, SMART health, disk fingerprint)
       --no-storage    skip storage health checks
       --no-security   skip intrusion, SEL and hardware-fingerprint checks
       --no-sudo       never call sudo (only unprivileged sources are read)
+  -V, --version       print the version
   -h, --help          show built-in help
 ```
 
@@ -96,38 +128,31 @@ healthcheck [options] [host ...]
 
 ```bash
 # Is anything wrong right now?
-~/watchdogs.d/healthcheck -q
+healthcheck -q
 
 # Watch it live while you fix a fan, the AC or a disk (Ctrl-C to stop)
-~/watchdogs.d/healthcheck -q -w 30
+healthcheck -q -w 30
 
-# Check several servers from one place
-~/watchdogs.d/healthcheck -q alphadovotica otherhost 10.10.0.50
-
-# Check a list of servers
-cat > ~/watchdogs.d/hosts.txt <<'EOF'
-alphadovotica
-# otherhost      <- commented out
-EOF
-~/watchdogs.d/healthcheck -q -f ~/watchdogs.d/hosts.txt
+# Check several servers from one place (the script ships itself over SSH)
+./healthcheck -q host1 host2 10.10.0.50
+./healthcheck -q -f hosts.txt              # one host per line, # comments allowed
 
 # Stricter inlet alert just for this run
-INLET_WARN=28 INLET_CRIT=32 ~/watchdogs.d/healthcheck -q
+INLET_WARN=28 INLET_CRIT=32 healthcheck -q
 
 # Only the tampering checks
-~/watchdogs.d/healthcheck --no-power --no-storage
+healthcheck --no-power --no-cooling --no-storage
 ```
 
 ### Checking other hosts
 
 Hosts given on the command line are reached with plain `ssh` (`BatchMode=yes`, 10-second
-connect timeout). It uses your normal `~/.ssh/config`, so aliases, users and keys work as usual.
-The script **sends a copy of itself** to each host, runs it from a temp file, and deletes it,
-so **nothing needs to be installed on the remote hosts** except `bash`. Thresholds and options
-(including `--accept` and `HEALTHCHECK_STATE`) are passed along to each host; each host
-keeps its own baseline.
+connect timeout), using your `~/.ssh/config`. The script **sends a copy of itself** to
+each host, runs it from a temp file, and deletes it, so **nothing needs to be installed
+on the remote hosts** except `bash`. Thresholds and options (including `--accept` and
+`HEALTHCHECK_STATE`) are passed along; each host keeps its own baseline.
 
-The remote user needs passwordless `sudo` (or must be root) to read the iDRAC and disks there.
+The remote user needs passwordless `sudo` (or must be root) for the BMC and disks.
 A host that can't be reached is reported as `UNKNOWN` and the other hosts are still checked:
 
 ```
@@ -136,7 +161,17 @@ RESULT no-such-host.invalid: UNKNOWN - ssh/remote run failed (exit 255)
 
 ### Thresholds
 
-Whole numbers. Override any of them with an environment variable.
+Whole numbers. Set them per host in **`/etc/healthcheck.conf`** (or the file named by
+`$HEALTHCHECK_CONF`): one `KEY=NUMBER` per line, `#` comments allowed. Only the names
+below are read and nothing is executed. An environment variable overrides the file, and
+in multi-host mode only the variables you set yourself are passed to the remote hosts,
+so each host's own file still applies.
+
+```
+# /etc/healthcheck.conf (the Ansible role writes it from sre_baremetal_watchdog_thresholds)
+POWER_WARN=380
+POWER_CRIT=420
+```
 
 | Kind | Warn | Crit | Variables |
 |---|---|---|---|
@@ -146,124 +181,125 @@ Whole numbers. Override any of them with an environment variable.
 | SATA/SAS disk | 50 | 60 | `DISK_WARN` `DISK_CRIT` |
 | NVMe | 70 | 80 | `NVME_WARN` `NVME_CRIT` |
 | GPU | 80 | 90 | `GPU_WARN` `GPU_CRIT` |
-| Other (chipset, board, DIMMs, ...) | 75 | 90 | `OTHER_WARN` `OTHER_CRIT` |
+| Other (chipset, board, DIMMs, PSU zones, ...) | 75 | 90 | `OTHER_WARN` `OTHER_CRIT` |
 | **Power** (total draw, watts) | 880 | 1000 | `POWER_WARN` `POWER_CRIT` |
 | **Filesystem** space or inodes used (%) | 85 | 95 | `FS_WARN` `FS_CRIT` |
 | **SSD life remaining** (%, lower is worse) | 20 | 10 | `SSD_LIFE_WARN` `SSD_LIFE_CRIT` |
+| Kernel log window searched for errors (hours) | 24 | | `KLOG_HOURS` |
 
-Extra rules:
 - If a kernel sensor reports its own lower `max`/`crit` limit, that limit wins.
-  For example, coretemp's `high = 80` keeps CPU warn at 80.
-- If the iDRAC itself marks a sensor `nc` (non-critical) or `cr` (critical), the script
+- If the BMC itself marks a sensor `nc` (non-critical) or `cr` (critical), the script
   reports at least WARN or CRIT, whatever the numbers say.
-- The inlet and exhaust defaults are conservative guesses, **not Dell's official limits**.
-  Tune them to match your iDRAC settings if they turn out too strict or too loose.
+- The inlet and exhaust defaults are conservative guesses, **not vendor limits**.
+- **Power defaults are sized for one 1100 W PSU** (the Dell R630 tested), so they still
+  hold when redundancy is lost. Set `POWER_WARN` / `POWER_CRIT` per host to ~80 % / ~90 %
+  of a single PSU's rating in `/etc/healthcheck.conf`.
 
-Normal readings on alphadovotica at idle (Nov 2026), for comparison:
-
-| Sensor | Normal |
-|---|---|
-| Inlet | ~18-22 C |
-| Exhaust | ~26-30 C |
-| CPU packages | ~36-44 C |
-| CPU cores | ~25-35 C |
-| SSDs (behind PERC) | ~19-24 C |
-| Power draw | ~140-150 W idle, peaks up to ~413 W |
-| SSD life remaining | 96% on both (Nov 2026; 70,418 and 52,734 power-on hours) |
-
-### Power checks
+### Power and cooling checks
 
 | Line | What it shows | When it is not OK |
 |---|---|---|
 | `power bmc DCMI instantaneous` | total draw of the whole server, watts | at or above `POWER_WARN` / `POWER_CRIT` |
-| `INFO power bmc DCMI min / avg / max` | the iDRAC's own statistics, for context | never (full report only, not with `-q`) |
+| `INFO power bmc DCMI min / avg / max` | the BMC's own statistics, for context | never (full report only) |
 | `psu bmc PS Redundancy` | whether the PSUs can cover for each other | `Redundancy Lost` / `Degraded` -> WARN |
-| `psu bmc PSU N [10.N]` | each PSU's state, input current and voltage, and their product (`~W in`) | AC lost, input out of range, predictive failure, config error -> WARN; failure detected -> CRIT |
+| `psu bmc PSU N [10.N]` | each PSU's state, input current and voltage (Dell) or output watts (HPE) | AC lost, out of range, predictive failure, config error -> WARN; failure detected -> CRIT |
+| `fan bmc <fan>` | a fan that is not OK | degraded -> WARN; failed / non-recoverable / 0 RPM -> CRIT |
+| `fan bmc Fan Redundancy` | whether the fans can cover for each other | `Redundancy Lost` -> WARN |
+| `fan bmc fans OK` | one summary line for all healthy fans | |
 
-The power thresholds assume **one** 1100 W PSU (alphadovotica's PSUs are
-`PWR SPLY,1100W,RDNT,DELTA`), because the server has to keep running on one PSU when the
-other one fails. WARN at 880 W is 80 % of that and CRIT at 1000 W leaves a margin, since
-these PSUs deliver a little less than 1100 W on ~120 V mains. For other hardware, set
-`POWER_WARN` / `POWER_CRIT` to match the rating of a single PSU.
-
-The DCMI min / avg / max cover the iDRAC's own sampling window. On the R630 the reported
-"Sampling period" (1 second) doesn't match the values, so treat them as "recent".
+Some BMCs (HPE iLO 4) keep the IPMI status column at `ok` while the reading says
+`Transition to Degraded` or `Redundancy Lost`; the script reads the text as well.
 
 ### Storage checks
 
 | Line | What it shows | When it is not OK |
 |---|---|---|
-| `smart <disk>` | SMART verdict, life remaining, power-on hours, bad-sector/error counters | health not PASSED/OK, an attribute failing now, NVMe critical warning, life <= `SSD_LIFE_CRIT` -> CRIT; reallocated / pending / uncorrectable sectors, CRC or media errors, grown defects, an attribute that failed in the past, life <= `SSD_LIFE_WARN` -> WARN |
-| `raid sda PERC ...` | the RAID virtual disk as the OS sees it | not `running`, or read-only -> CRIT |
-| `bay bmc Drive N` | the iDRAC's drive-bay sensor | drive fault / in failed array -> CRIT; predictive failure / in critical (degraded) array / rebuild -> WARN |
-| `bay bmc chassis drive fault` | the iDRAC's overall drive-fault flag | `true` -> CRIT |
-| `sel drive failed` / `sel RAID degraded/rebuild` | the same drive states logged in the SEL since the baseline | CRIT / WARN |
-| `kernel disk/RAID errors this boot` | matching kernel log lines since boot: PERC degraded/offline/failed/fault/predictive/rebuild, I/O and medium errors, ext4/XFS/btrfs errors, remount read-only | any -> WARN (shows the count and the last line) |
-| `fs <mount>` | space and inodes used | at or above `FS_WARN` / `FS_CRIT`; **read-only** although `/` or `/etc/fstab` says read-write -> CRIT |
-| `fs ext4 error counters` | errors the ext4 driver recorded in each superblock | any -> WARN (they persist until `fsck` clears them) |
+| `smart <disk>` | SMART verdict, life remaining, power-on hours, bad-sector / error counters | health not PASSED/OK, an attribute failing now, NVMe critical warning, life <= `SSD_LIFE_CRIT` -> CRIT; reallocated / pending / uncorrectable sectors, CRC or media errors, **SAS grown defects**, an attribute that failed in the past, life <= `SSD_LIFE_WARN` -> WARN |
+| `raid <dev> <model>` | a RAID logical disk as the OS sees it | not `running`, or read-only -> CRIT |
+| `bay bmc <bay>` | the BMC's drive-bay sensor | drive fault / in failed array -> CRIT; predictive failure / in critical (degraded) array / rebuild -> WARN |
+| `bay bmc chassis drive fault` | the BMC's overall drive-fault flag | `true` -> CRIT |
+| `kernel disk/RAID errors, last 24 h` | matching kernel log lines: RAID degraded/offline/failed/fault/predictive/rebuild, I/O and medium errors, ext4/XFS/btrfs errors, remount read-only | any -> WARN (count and last line) |
+| `fs <mount>` | space and inodes used | at or above `FS_WARN` / `FS_CRIT`; **read-only although `/` or `/etc/fstab` says read-write** -> CRIT |
+| `fs ext4 error counters` | errors ext4 recorded in each superblock | any -> WARN (they persist until `fsck` clears them) |
 
-**RAID state limit:** the PERC hides its RAID from the OS. `sda` is one virtual disk, and
-without Dell's `perccli64` (or Broadcom's `storcli64`) nothing on the OS side reports it as
-optimal, degraded or rebuilding. When a mirror member fails, the script still notices it
-through the iDRAC drive-bay sensor and drive-fault flag, the SEL drive events, that disk's
-SMART health, and the disk missing from the hardware baseline. A `--` line in the full
-report says this. Installing `perccli64` would add the virtual-disk state directly.
+Disks are found with `smartctl --scan-open` (which covers drives behind a Dell PERC as
+`megaraid,N`) plus, for each HPE Smart Array controller (`hpsa`/`cciss` driver), a probe
+of `-d cciss,0..N` that stops after two indices in a row that are not disks.
+
+**RAID state limit:** hardware RAID controllers hide the array from the OS. Without the
+vendor CLI (Dell `perccli64`, HPE `ssacli`, Broadcom `storcli64`) nothing on the OS side
+says optimal, degraded or rebuilding. A failed member still shows up through the BMC
+drive sensors, SEL drive events, that disk's SMART health, and the disk missing from the
+hardware baseline. A `--` line says this, naming the CLI for the detected vendor.
+
+The kernel log is read from the journal for the last `KLOG_HOURS` (fast even on a 4 GB
+journal; a whole-boot read took 30-100 s on the iLO 4 test host). `dmesg` is only the
+fallback, because firewall logging can flood the ring buffer down to the last few minutes.
 
 Only `/`, mounts listed in `/etc/fstab`, and other writable mounts are checked for space;
-read-only images not in fstab (snaps, WSL driver/header mounts) are full by design and skipped.
+read-only images not in fstab (snaps, WSL mounts) are full by design and skipped.
 
 ### Security checks (tampering)
 
 These answer "has anyone been inside this box or changed its hardware since we last
 looked?". They compare against a **baseline** recorded with `--accept`, kept in
-`/var/lib/healthcheck/baseline` (the playbook creates the directory, owned by `ubuntu`).
+`/var/lib/healthcheck/baseline`.
 
 | Line | What it shows | When it is not OK |
 |---|---|---|
-| `chassis bmc chassis cover` | the cover, right now | open -> CRIT |
-| `sel cover opened` | each cover opening the iDRAC logged since the baseline | CRIT |
+| `chassis bmc chassis cover` | the cover, right now | open -> CRIT; `INFO ... not monitored` when the BMC has no intrusion sensor |
+| `sel cover opened` | each cover opening the BMC logged since the baseline | CRIT |
 | `sel drive removed` / `drive inserted` | drive pulled from / pushed into a bay | CRIT |
 | `sel memory added/removed`, `component removed` | DIMM changes; a PSU or CPU no longer present | CRIT |
-| `sel SEL cleared`, `SEL cleared or rewritten` | the event log was wiped since the baseline (covering tracks?) | CRIT |
-| `sel AC power loss` | the iDRAC restarted after the server lost **all** AC power | WARN: while fully unplugged the iDRAC is off and **cannot log a cover opening**, so check the fingerprint lines |
-| `hw <category>` | hardware fingerprint vs the baseline, one line per category | any item added, removed or changed: CRIT for `system`, `cpu`, `dimm`, `fru`, `disk`, `pci`, `nic`; WARN for `usb` and `firmware.*` |
+| `sel SEL cleared`, `SEL cleared or rewritten` | the event log was wiped since the baseline | CRIT |
+| `sel PSU AC lost` | a PSU lost AC power | WARN: if **all** PSUs lost AC, the BMC was off and **could not log a cover opening**, so check the fingerprint lines |
+| `sel SEL capacity` | the event log is >= 90 % full or overflowing | WARN: new events (incl. openings) will be dropped |
+| `hw <category>` | hardware fingerprint vs the baseline, one line per category | item added, removed or changed: CRIT for `system`, `cpu`, `dimm`, `fru`, `disk`, `pci`, `nic`; WARN for `usb` and `firmware.*` |
 | `hw baseline` | no baseline recorded yet | WARN (the SEL history is then only summarised, not judged) |
 
-Fingerprint categories (alphadovotica, Nov 2026: 200 items):
+The SEL also reports faults logged since the baseline in their own sections: PSU
+failure (power), fan degraded / failed (cooling), drive failed / RAID degraded (storage),
+memory and CPU errors (a `hardware` section).
 
-| Category | Items | What a change means |
+| Fingerprint category | Items | What a change means |
 |---|---|---|
 | `system` | service tag, board and chassis serials, product name | different motherboard / chassis |
 | `cpu` | model and CPUID per socket | CPU swapped |
 | `dimm` | size and serial per slot, or `empty` | DIMM swapped, added or removed |
-| `fru` | iDRAC FRU serials: PSUs, PERC, NIC daughter card, backplane, board | PSU, controller, NIC or backplane swapped |
-| `disk` | model and serial per physical disk (`megaraid,N`) | disk swapped, moved or missing (a missing mirror member also means a degraded RAID) |
+| `fru` | BMC FRU serials: PSUs, RAID controller, NIC card, backplane, board | part swapped |
+| `disk` | model and serial per physical disk (`megaraid,N` / `cciss,N`) | disk swapped, moved or missing (a missing array member also means a degraded RAID) |
 | `pci` | vendor:device per PCI slot | card added, removed or replaced |
 | `nic` | permanent MAC per physical port | NIC replaced |
 | `usb` | USB devices by vendor:product, with count | a keyboard, stick or other device plugged in or removed |
-| `firmware.bios` / `.bmc` / `.disk` | BIOS, iDRAC and disk firmware versions | firmware flashed (expected after an update, otherwise suspicious) |
+| `firmware.bios` / `.bmc` / `.disk` | BIOS, BMC and disk firmware versions | firmware flashed (expected after an update, otherwise suspicious) |
 
-**After planned hardware work** (replacing a disk, adding RAM, flashing firmware, opening
-the cover), check the report, then run `healthcheck --accept`. It prints each change it
-is accepting as an `ACPT` line, writes the new baseline, and moves the SEL position to the
-newest record. Changes that were *not* planned are the point of these checks: investigate
-before accepting.
+**After planned hardware work** (replacing a disk, adding RAM, flashing firmware,
+opening the cover), check the report, then run `healthcheck --accept`. It prints each
+change it is accepting as an `ACPT` line, writes the new baseline, and moves the SEL
+position to the newest record. Changes that were *not* planned are the point of these
+checks: investigate before accepting.
 
 What it cannot do:
 - It is not tamper-proof against someone with root on the host: they can rewrite the
-  baseline. The SEL lives in the iDRAC, though; clearing it is itself reported.
-- Cover openings are only logged while the server has standby power (see `AC power loss`).
-- A part swapped for one with the same serial (or a device that reports none) is not seen.
-- It only looks when it runs. Nothing schedules it yet (see Possible next steps).
+  baseline. The SEL lives in the BMC, though, and clearing it is itself reported.
+- Cover openings are only logged where an intrusion switch is fitted and while the BMC
+  has standby power.
+- A part swapped for one with the same serial (or one that reports none) is not seen.
+- It only looks when it runs.
 
-**Current state (Nov 2026)** on alphadovotica, so these are not mistaken for new problems:
-- PSU 1 has no AC: every run reports `WARNING` with `PS Redundancy: Redundancy Lost` and
-  `PSU 1: AC lost` (the open 2026-11-09 hardware inventory item). Each full power loss also
-  re-logs PSU 1's "AC lost" in the SEL, which is how `AC power loss` is detected.
-- `/` is 87 % full (57 GiB free): `WARN` at the default `FS_WARN=85`.
-- The SEL already holds 5 cover openings (Oct 9, Oct 11 twice, Oct 30, Nov 1), a reseat of
-  both drives (Oct 30) and 15 full power losses, from onboarding and the outages in the
-  hardware inventory. The first `--accept` acknowledges them.
+### Running it from an agent or monitoring
+
+- **Exit code** is the verdict: 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN (also SSH failure
+  in multi-host mode). With several hosts it returns the worst.
+- **`-q`** prints only the lines that are not OK, each prefixed with the hostname, then
+  one `RESULT host: STATUS - ...` line per host. That is stable to parse; the full
+  report's layout is for people. (A `--json` output is on the roadmap.)
+- **Do not let the agent run `--accept`.** Accepting hardware changes is a human
+  decision; an agent that can accept could approve tampering. Run the installed
+  `/usr/local/sbin/healthcheck` through a sudoers rule that allows exactly that command
+  with `-q` and nothing else, rather than giving the agent's user passwordless
+  `ipmitool` (which can also power the server off or clear the SEL).
+- The script only reads, except `--accept` (writes the baseline) and its own temp files.
 
 ### Exit codes
 
@@ -274,90 +310,65 @@ What it cannot do:
 | 2 | CRITICAL: at least one check at or above its crit level |
 | 3 | UNKNOWN: no temperature sensors readable, bad option/threshold, or SSH failed |
 
-With several hosts, the script returns the **worst** result, ranked CRITICAL > WARNING > UNKNOWN > OK.
-
 ### Reading the output
 
 ```
-== alphadovotica  2026-11-27 18:13:27 UTC ==
-  OK    cpu     coretemp#0 Package id 0              42 C  (warn 80, crit 90)
-  OK    inlet   bmc Inlet Temp                       22 C  (warn 35, crit 42)
-  OK    exhaust bmc Exhaust Temp                     30 C  (warn 60, crit 70)
-  OK    cpu     bmc CPU 1 Temp                       43 C  (warn 80, crit 90)
-  OK    power   bmc DCMI instantaneous              143 W  (warn 880, crit 1000)
-  INFO  power   bmc DCMI min / avg / max           85 / 169 / 413 W  (BMC sampling window)
-  WARN  psu     bmc PS Redundancy                  Redundancy Lost
-  WARN  psu     bmc PSU 1 [10.1]                   AC lost
-  OK    psu     bmc PSU 2 [10.2]                   present, 1.20 A @ 126 V (~151 W in)
-  OK    disk    megaraid,0 SSDSC2BB480G7R            23 C  (warn 50, crit 60)
-  OK    smart   megaraid,0 SSDSC2BB480G7R          PASSED, life 96%, 70418 h, no bad sectors/errors
-  OK    raid    sda PERC H730P Mini                state running, read-write
-  OK    bay     bmc Drive 0                        Drive Present
-  OK    bay     bmc chassis drive fault            false
-  OK    kernel  disk/RAID errors this boot         none in kernel log
-  WARN  fs      /                                   87% used, 57 GiB free, inodes 57%  (warn 85, crit 95)
-  OK    fs      ext4 error counters                0 on dm-0, sda2
-  OK    chassis bmc chassis cover                  closed (iDRAC intrusion sensor)
-  OK    hw      dimm                               4 items match the baseline
-  CRIT  hw      disk megaraid,1                    REMOVED: was SSDSC2BB480G7R BTDV...
-  OK    sel     new SEL security events            none since 11/17/26 02:17:33 UTC (#2c)
+== host1  2026-11-27 18:48:09 UTC ==
+  OK    inlet   bmc 01-Inlet Ambient                 14 C  (warn 35, crit 42)
+  OK    power   bmc DCMI instantaneous              116 W  (warn 880, crit 1000)
+  OK    psu     bmc PSU 1 [10.1]                   present, 45 W
+  WARN  fan     bmc Fan 1                          19%, Degraded
+  WARN  fan     bmc Fans                           Redundancy Lost
+  OK    disk    cciss,0 HITACHI HCBRE0900GBAS1       30 C  (warn 50, crit 60)
+  WARN  smart   cciss,0 HITACHI HCBRE0900GBAS1     OK: grown 565
+  OK    raid    sda LOGICAL VOLUME                 state running, read-write
+  OK    kernel  disk/RAID errors, last 24 h        none
+  INFO  chassis bmc chassis cover                  not monitored: the BMC has no intrusion sensor
+  OK    hw      disk                               4 items match the baseline
+  OK    sel     new SEL events                     none since 05/13/2026 18:50:46 (#35)
   --    raid: ...                                     <- a source was skipped or limited, and why
-RESULT alphadovotica: CRITICAL - 24 sensors (...); power 143 W (max 413), 4 checks (...); storage 10 checks (...); security 13 checks (...)
+RESULT host1: WARNING - 52 sensors (...); power 116 W (max 169), 4 checks (...); cooling 3 checks (2 warn, 0 crit); ...
 ```
 
 - `coretemp#0` / `coretemp#1` are CPU socket 0 and socket 1.
-- `bmc ...` readings come from the iDRAC. Dell names each CPU probe just "Temp", so the
+- `bmc ...` readings come from the BMC. Dell names each CPU probe just "Temp", so the
   script relabels them `CPU 1 Temp` / `CPU 2 Temp` using the IPMI entity ID (3.1, 3.2).
-- `megaraid,N` is physical drive N behind the PERC controller.
-- `PSU N [10.N]`: N is the PSU number, taken from IPMI entity 10.N (PSU 1 = `PS1` in the iDRAC).
-- SEL lines show the event time as the iDRAC logged it and its record number (`#15`);
+- `megaraid,N` / `cciss,N` is physical drive N behind the PERC / Smart Array controller.
+- `PSU N [10.N]`: N is the PSU number, taken from IPMI entity 10.N.
+- SEL lines show the event time as the BMC logged it and its record number (`#15`);
   `sudo ipmitool sel elist` shows the whole log.
 - `INFO` lines are context and never change the result. `ACPT` lines appear only with
   `--accept`: changes being accepted into the new baseline.
-- In `-q` mode each problem line starts with the hostname, so output from several hosts stays readable.
-
-### Using it from cron
-
-```cron
-# every 10 min: append problems to a log (quiet mode prints nothing per check when all is OK)
-*/10 * * * * /home/ubuntu/watchdogs.d/healthcheck -q >> /home/ubuntu/watchdogs.d/healthcheck.log 2>&1
-```
-
-To alert only on failure, use the exit code:
-
-```bash
-~/watchdogs.d/healthcheck -q > /tmp/healthcheck.txt || mail -s "HEALTH: $(hostname)" you@example.com < /tmp/healthcheck.txt
-```
 
 ### Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `ipmi: cannot read BMC, needs root or passwordless sudo` | run as root, or give the user NOPASSWD sudo for `ipmitool` |
+| `ipmi: cannot read BMC, needs root or passwordless sudo` | run as root, or via sudo |
 | `ipmi: no local BMC device` | no BMC, or kernel modules missing: `sudo modprobe ipmi_si ipmi_devintf` |
 | `ipmi: ipmitool not installed` | `sudo apt install ipmitool` |
 | `disk: smartctl not installed` | `sudo apt install smartmontools` |
-| `disk: no devices from smartctl --scan-open` | needs root / passwordless sudo |
+| `disk: smartctl --scan-open failed` | needs root / passwordless sudo |
 | `hw baseline: none in /var/lib/healthcheck` | run `healthcheck --accept` once the hardware is known-good |
-| `baseline: accept: cannot write ...` | create the directory: `sudo install -d -o ubuntu -m 0750 /var/lib/healthcheck` (the playbook does this) |
+| `baseline: accept: cannot write ...` | `sudo install -d -o $USER -m 0750 /var/lib/healthcheck` |
 | `security: 'X' not readable this run` | that source needs sudo; it is skipped, not reported as missing |
 | `storage: kernel log not readable` | add the user to the `adm` group, or run with sudo |
 | `ssh/remote run failed (exit 255)` | host unreachable, or key auth not set up (`BatchMode` means no password prompts) |
-| Run is slow | `--no-disks` (SMART on RAID is the slowest part), `--no-security` or `--no-power`. Each external command has a 30 s timeout |
-| `power: BMC reports no power reading` | the BMC has neither DCMI nor a `Pwr Consumption` sensor; PSU lines are still shown if available |
+| Run is slow | `--no-disks`, `--no-security` or `--no-power`. Each external command has a 30 s timeout |
 
 ### Requirements
 
-- `bash` 4.4 or newer (alphadovotica has 5.3), plus coreutils (`timeout`), `awk`, util-linux
-  (`lsblk`, `findmnt`)
+- `bash` 4.4 or newer, coreutils (`timeout`), `awk`, util-linux (`lsblk`, `findmnt`)
 - Optional: `ipmitool`, `smartmontools`, `dmidecode`, `pciutils`, `usbutils`, `ethtool`,
   `nvidia-smi`. Each check is skipped cleanly if its tool is missing
 
-### Possible next steps
+### Roadmap
 
-- Schedule it (cron or a systemd timer) and alert on the exit code, or expose the RESULT
-  through the Zabbix agent like the SSL VPN watchdog
-- `perccli64` for the RAID virtual-disk state (optimal / degraded / rebuild)
-- Fan speeds and fan redundancy from the iDRAC (`ipmitool sdr type fan`)
-- Read the PSU rating from the FRU (`ipmitool fru`) to set the power thresholds automatically
-- `--json` output for dashboards
+- `--json` output with a stable ID per check, for agents and dashboards
+- Detect full power losses from the OS boot history and the BMC's "Last Power Event"
+  (today only PSU AC-lost events in the SEL hint at them)
+- RAID virtual-disk state through `perccli64` / `ssacli` / `storcli64` when installed
+- HPE IML (iLO's own log) via `ilorest`/Redfish, where the IPMI SEL is incomplete
+- Use the BMC's own sensor thresholds (`ipmitool sensor`) instead of the generic
+  `OTHER_*` defaults
+- Read the PSU rating from the FRU to set the power thresholds automatically
