@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 #
-# healthcheck - quick "is this box cooking, or losing power?" check.
+# healthcheck - quick "is this box cooking, failing, or being tampered with?" check.
 #
-# Reads every temperature source it can find and flags anything near its limit:
-#   cpu/other  kernel hwmon sensors (coretemp, k10temp, nvme, drivetemp, ...)
-#   ipmi       BMC / iDRAC sensors: inlet, exhaust, CPU    (needs root or sudo -n)
-#   disk       SMART temps, incl. drives behind PERC/MegaRAID (needs root or sudo -n)
-#   gpu        nvidia-smi, if installed
-# and, from the same BMC, the power side of a hot or failing box:
-#   power      total draw in watts (DCMI; min/avg/max shown too)
-#   psu        each PSU's state, current and input voltage, plus PSU redundancy
+# Reads what the machine can tell about itself and flags anything wrong:
+#   temps     kernel hwmon (CPU, NVMe, ...), BMC/iDRAC inlet/exhaust/CPU, SMART disk
+#             temps (incl. drives behind PERC/MegaRAID), NVIDIA GPUs
+#   power     BMC total draw in watts; each PSU's state, current, voltage; PSU redundancy
+#   storage   SMART health and wear of every disk, RAID logical disks as the OS sees
+#             them, iDRAC drive-bay sensors and drive-fault flag, kernel disk/RAID
+#             errors this boot, filesystem space, inodes, read-only mounts, ext4 errors
+#   security  chassis cover (iDRAC intrusion sensor); new iDRAC SEL events since the last
+#             --accept (cover opened, drive pulled/inserted, PSU/DIMM removed, full power
+#             loss, SEL cleared); hardware fingerprint (serials of board, CPUs, DIMMs, PSUs,
+#             controllers, disks; PCI devices, NIC MACs, USB devices, firmware versions)
+#             compared with the accepted baseline
+# Most sources need root or passwordless sudo -n; without them they are skipped, and a
+# "--" line says why.
 #
 # Usage:
 #   healthcheck [options] [host ...]
@@ -18,17 +24,23 @@
 #   host ...   send this script to each host over SSH, run it there, collect results
 #
 # Options:
-#   -q, --quiet        print only sensors that are not OK, plus one RESULT line per host
-#   -w, --watch SECS   repeat every SECS seconds until Ctrl-C
-#   -f, --hosts FILE   read hosts from FILE (one per line, # comments allowed)
-#       --no-ipmi      skip BMC sensors (temperatures and power)
-#       --no-power     skip BMC power draw and PSU checks
-#       --no-disks     skip SMART disk temps (the slowest part on RAID boxes)
-#       --no-sudo      never call sudo (only unprivileged sources are read)
-#   -h, --help         show this help
+#   -q, --quiet         print only checks that are not OK, plus one RESULT line per host
+#   -w, --watch SECS    repeat every SECS seconds until Ctrl-C
+#   -f, --hosts FILE    read hosts from FILE (one per line, # comments allowed)
+#       --accept        after planned hardware work: show what changed, then record the
+#                       current hardware fingerprint and SEL position as the baseline
+#       --state-dir DIR where the baseline is kept (default /var/lib/healthcheck,
+#                       or $HEALTHCHECK_STATE)
+#       --no-ipmi       skip all BMC/iDRAC sources
+#       --no-power      skip power draw and PSU checks
+#       --no-disks      skip smartctl (disk temps, SMART health, disk fingerprint)
+#       --no-storage    skip storage health checks
+#       --no-security   skip intrusion, SEL and hardware-fingerprint checks
+#       --no-sudo       never call sudo (only unprivileged sources are read)
+#   -h, --help          show this help
 #
-# Thresholds in degrees C. Override with environment variables,
-# e.g.  INLET_WARN=30 healthcheck host1 host2
+# Thresholds. Override with environment variables, e.g.  INLET_WARN=30 healthcheck host1
+#   Degrees C:
 #   CPU_WARN=80      CPU_CRIT=90      (lowered further if the sensor reports its own limits)
 #   INLET_WARN=35    INLET_CRIT=42
 #   EXHAUST_WARN=60  EXHAUST_CRIT=70
@@ -36,37 +48,55 @@
 #   NVME_WARN=70     NVME_CRIT=80
 #   GPU_WARN=80      GPU_CRIT=90
 #   OTHER_WARN=75    OTHER_CRIT=90    (chipset, board, DIMMs, anything uncategorised)
-# Power thresholds in watts of total draw (defaults sized for ONE 1100 W PSU,
-# so they still hold when redundancy is lost):
+#   Watts of total draw (sized for ONE 1100 W PSU, so they hold when redundancy is lost):
 #   POWER_WARN=880   POWER_CRIT=1000
+#   Percent used of a filesystem's space or inodes:
+#   FS_WARN=85       FS_CRIT=95
+#   Percent SSD life remaining (lower is worse):
+#   SSD_LIFE_WARN=20 SSD_LIFE_CRIT=10
 # A BMC sensor that the BMC itself marks non-critical/critical is flagged regardless.
-# PSU states: AC lost / out of range / predictive failure / redundancy lost -> WARN,
-# PSU failure detected -> CRIT.
+# Power: PSU AC lost / out of range / predictive failure / redundancy lost -> WARN,
+#   PSU failure detected -> CRIT.
+# Storage: SMART failed, an attribute failing now, drive fault, read-only filesystem,
+#   logical disk not running -> CRIT; reallocated/pending/uncorrectable sectors, CRC or
+#   media errors, wear, kernel disk errors, ext4 errors, RAID degraded/rebuild -> WARN.
+# Security: cover open now, cover opened / drive or PSU or DIMM removed or inserted /
+#   SEL cleared since the baseline, any hardware serial or ID change -> CRIT;
+#   full power loss (openings while unpowered are not logged), firmware or USB
+#   changes, no baseline yet -> WARN.
 #
 # Exit status (worst across all hosts, Nagios-compatible):
-#   0 OK   1 WARNING   2 CRITICAL   3 UNKNOWN (nothing readable, or SSH failed)
+#   0 OK   1 WARNING   2 CRITICAL   3 UNKNOWN (no temperatures readable, or SSH failed)
 
 set -uo pipefail
 
 THRESHOLD_VARS=(CPU_WARN CPU_CRIT INLET_WARN INLET_CRIT EXHAUST_WARN EXHAUST_CRIT
                 DISK_WARN DISK_CRIT NVME_WARN NVME_CRIT GPU_WARN GPU_CRIT
-                OTHER_WARN OTHER_CRIT POWER_WARN POWER_CRIT)
-: "${CPU_WARN:=80}"     "${CPU_CRIT:=90}"
-: "${INLET_WARN:=35}"   "${INLET_CRIT:=42}"
-: "${EXHAUST_WARN:=60}" "${EXHAUST_CRIT:=70}"
-: "${DISK_WARN:=50}"    "${DISK_CRIT:=60}"
-: "${NVME_WARN:=70}"    "${NVME_CRIT:=80}"
-: "${GPU_WARN:=80}"     "${GPU_CRIT:=90}"
-: "${OTHER_WARN:=75}"   "${OTHER_CRIT:=90}"
-: "${POWER_WARN:=880}"  "${POWER_CRIT:=1000}"
+                OTHER_WARN OTHER_CRIT POWER_WARN POWER_CRIT FS_WARN FS_CRIT
+                SSD_LIFE_WARN SSD_LIFE_CRIT)
+: "${CPU_WARN:=80}"      "${CPU_CRIT:=90}"
+: "${INLET_WARN:=35}"    "${INLET_CRIT:=42}"
+: "${EXHAUST_WARN:=60}"  "${EXHAUST_CRIT:=70}"
+: "${DISK_WARN:=50}"     "${DISK_CRIT:=60}"
+: "${NVME_WARN:=70}"     "${NVME_CRIT:=80}"
+: "${GPU_WARN:=80}"      "${GPU_CRIT:=90}"
+: "${OTHER_WARN:=75}"    "${OTHER_CRIT:=90}"
+: "${POWER_WARN:=880}"   "${POWER_CRIT:=1000}"
+: "${FS_WARN:=85}"       "${FS_CRIT:=95}"
+: "${SSD_LIFE_WARN:=20}" "${SSD_LIFE_CRIT:=10}"
 
 SELF=${BASH_SOURCE[0]:-}
-QUIET=0 WATCH=0 DO_IPMI=1 DO_POWER=1 DO_DISKS=1 USE_SUDO=1
+QUIET=0 WATCH=0 DO_IPMI=1 DO_POWER=1 DO_DISKS=1 DO_STORAGE=1 DO_SECURITY=1 USE_SUDO=1 ACCEPT=0
+STATE_DIR=${HEALTHCHECK_STATE:-/var/lib/healthcheck} STATE_SET=${HEALTHCHECK_STATE:+1}
 HOSTS=()
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 CMD_TIMEOUT=30
 STATUS_TAG=(OK WARN CRIT UNKN)
 STATUS_WORD=(OK WARNING CRITICAL UNKNOWN)
+# fingerprint categories, in report order; a change in these is CRIT, in firmware.*/usb WARN
+FP_ORDER=(system cpu dimm fru disk pci nic usb firmware.bios firmware.bmc firmware.disk)
+declare -A G_N=() G_W=() G_C=() FP=() FP_CATS=() BL=() BL_CATS=()
+G_ORDER=()
 
 # ---------------------------------------------------------------- helpers
 
@@ -74,6 +104,7 @@ die()   { echo "healthcheck: $*" >&2; exit 3; }
 usage() { sed -n '3,/^$/{/^$/d;s/^# \{0,1\}//;p;}' "$SELF"; }
 trim()  { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
 note()  { NOTES+=("$*"); }
+short() { local s=$1 n=${2:-70}; (( ${#s} > n )) && s="${s:0:n-3}..."; printf '%s' "$s"; }
 
 # first integer in a string ("18 degrees C" -> 18, " 37.5" -> 37)
 to_int() { [[ $1 =~ ^[[:space:]]*(-?[0-9]+) ]] && echo "${BASH_REMATCH[1]}"; }
@@ -111,16 +142,18 @@ worse() { if (( $(sev "$2") > $(sev "$1") )); then echo "$2"; else echo "$1"; fi
 
 reset_counts() {
     HOST_STATUS=0 N_SENSORS=0 N_WARN=0 N_CRIT=0 HOT_T=-999 HOT_NAME="" SEEN_NVME=0
-    N_POWER=0 P_WARN=0 P_CRIT=0 POWER_W="" POWER_MAX="" BMC_STATE=""
-    NOTES=()
+    POWER_W="" POWER_MAX="" BMC_STATE="" CHASSIS=""
+    G_N=() G_W=() G_C=() FP=() FP_CATS=() BL=() BL_CATS=()
+    G_ORDER=() NOTES=()
 }
 
-# report one power/PSU line: ST KIND NAME VALUE_TEXT  (counted apart from temperatures)
-power_line() {
-    local st=$1 kind=$2 name=$3 val=$4
-    N_POWER=$(( N_POWER + 1 ))
-    (( st == 1 )) && P_WARN=$(( P_WARN + 1 ))
-    (( st == 2 )) && P_CRIT=$(( P_CRIT + 1 ))
+# line GROUP ST KIND NAME VALUE  - one power/storage/security check, counted per group
+line() {
+    local g=$1 st=$2 kind=$3 name=$4 val=$5
+    if [[ ! -v G_N[$g] ]]; then G_N[$g]=0 G_W[$g]=0 G_C[$g]=0; G_ORDER+=("$g"); fi
+    G_N[$g]=$(( ${G_N[$g]} + 1 ))
+    (( st == 1 )) && G_W[$g]=$(( ${G_W[$g]} + 1 ))
+    (( st == 2 )) && G_C[$g]=$(( ${G_C[$g]} + 1 ))
     (( st > HOST_STATUS )) && HOST_STATUS=$st
     if (( QUIET )); then
         (( st > 0 )) && printf '%s  %-4s  %-7s %-34s %s\n' "$HOST" "${STATUS_TAG[st]}" "$kind" "$name" "$val"
@@ -128,6 +161,16 @@ power_line() {
         printf '  %-4s  %-7s %-34s %s\n' "${STATUS_TAG[st]}" "$kind" "$name" "$val"
     fi
     return 0
+}
+power_line() { line power "$@"; }
+
+# security finding: during --accept it is shown as accepted, not counted
+sec_line() {
+    if (( ACCEPT )) && (( $1 > 0 )); then
+        (( QUIET )) || printf '  %-4s  %-7s %-34s %s\n' ACPT "$2" "$3" "$4"
+    else
+        line security "$@"
+    fi
 }
 
 # informational line, full report only
@@ -149,12 +192,12 @@ bmc_ready() {
     [[ $BMC_STATE == yes ]]
 }
 
-# Every "ipmitool sdr type X" re-reads the BMC's sensor definitions (~1.3 s each on
-# the R630). Dump them once per process and pass -S; readings stay live.
+# Every "ipmitool sdr ..." / "sel elist" re-reads the BMC's sensor definitions (~1.3 s
+# each on the R630). Dump them once per process and pass -S; readings stay live.
 # If the dump fails (e.g. no sudo), ipmitool runs uncached and check_ipmi reports why.
 IPMI_S=() SDR_DIR=""
 sdr_cache() {
-    (( DO_POWER )) || return 0                 # one SDR query: caching would cost more than it saves
+    (( DO_POWER || DO_STORAGE || DO_SECURITY )) || return 0   # one query: caching costs more
     [[ -n $SDR_DIR ]] && return 0
     SDR_DIR=$(mktemp -d 2>/dev/null) || { SDR_DIR=""; return 0; }
     trap 'rm -rf "$SDR_DIR"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -164,9 +207,16 @@ sdr_cache() {
 }
 ipmi() { priv ipmitool "${IPMI_S[@]}" "$@"; }
 
+# "ipmitool chassis status", read once per run
+chassis_status() {
+    [[ -n $CHASSIS ]] || CHASSIS=$(ipmi chassis status 2>/dev/null </dev/null) || CHASSIS=" "
+    printf '%s' "$CHASSIS"
+}
+chassis_field() { chassis_status | awk -F: -v k="$1" '{ f=$1; gsub(/[ \t]+$/, "", f) } f == k { v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit }'; }
+
 bmc_floor() { case $1 in ok) echo 0 ;; nc) echo 1 ;; cr|nr) echo 2 ;; *) return 1 ;; esac; }
 
-# check KIND NAME TEMP WARN CRIT [MIN_STATUS]
+# check KIND NAME TEMP WARN CRIT [MIN_STATUS]   - one temperature
 check() {
     local kind=$1 name=$2 t=$3 w=$4 c=$5 st=${6:-0}
     if (( t >= c )); then st=2; elif (( t >= w && st < 1 )); then st=1; fi
@@ -185,7 +235,10 @@ check() {
     return 0
 }
 
-# ---------------------------------------------------------------- sources
+# fp_add CATEGORY KEY VALUE  - one hardware-fingerprint item collected this run
+fp_add() { FP["$1:$2"]=$3; FP_CATS[$1]=1; }
+
+# ---------------------------------------------------------------- temperatures
 
 check_hwmon() {
     local h name inp base t label kind w c lim found=0 z
@@ -252,12 +305,7 @@ check_ipmi() {
         n=$(trim "$n") st=$(trim "$st") ent=$(trim "$ent")
         [[ $rd == *degrees* ]] || continue          # "No Reading", "Disabled", ...
         t=$(to_int "$rd") || continue
-        case $st in
-            ok)    floor=0 ;;
-            nc)    floor=1 ;;
-            cr|nr) floor=2 ;;
-            *)     continue ;;
-        esac
+        floor=$(bmc_floor "$st") || continue
         shopt -s nocasematch
         if   [[ $n == *inlet* || $n == *ambient* || $n == *intake* ]]; then
             kind=inlet   w=$INLET_WARN   c=$INLET_CRIT
@@ -277,6 +325,22 @@ check_ipmi() {
         check "$kind" "bmc $label" "$t" "$w" "$c" "$floor"
     done <<<"$out"
 }
+
+check_gpu() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local out idx gname t
+    if ! out=$("${TMO[@]}" nvidia-smi --query-gpu=index,name,temperature.gpu \
+                 --format=csv,noheader,nounits 2>/dev/null </dev/null); then
+        note "gpu: nvidia-smi failed"
+        return 0
+    fi
+    while IFS=',' read -r idx gname t; do
+        t=$(to_int "$t") || continue
+        check gpu "GPU$(trim "$idx") $(trim "$gname")" "$t" "$GPU_WARN" "$GPU_CRIT"
+    done <<<"$out"
+}
+
+# ---------------------------------------------------------------- power
 
 # BMC power: total draw (DCMI, else the "Pwr Consumption" SDR), PSU redundancy,
 # and per PSU (IPMI entity 10.N) its state, input current and input voltage.
@@ -344,7 +408,7 @@ check_power() {
         power_line "$st" psu "bmc PS Redundancy" "$redund"
     fi
 
-    local e label val a vlt
+    local e val a vlt
     for e in "${ps_ids[@]}"; do
         rd=${ps_state[$e]}
         shopt -s nocasematch
@@ -378,6 +442,10 @@ power_watts() {
     power_line "$st" power "$1" "$(printf '%4d W  (warn %d, crit %d)' "$2" "$POWER_WARN" "$POWER_CRIT")"
 }
 
+# ---------------------------------------------------------------- disks (smartctl)
+
+# One smartctl call per disk feeds three things: its temperature, its SMART health
+# (storage) and its model/serial/firmware (security fingerprint).
 check_disks() {
     (( DO_DISKS )) || return 0
     command -v smartctl >/dev/null 2>&1 || { note "disk: smartctl not installed (apt install smartmontools)"; return 0; }
@@ -387,74 +455,527 @@ check_disks() {
         note "disk: no devices from smartctl --scan-open (needs root or passwordless sudo)"
         return 0
     fi
-    local dev dtype rest info t model w c label found=0
+    FP_CATS[disk]=1 FP_CATS[firmware.disk]=1    # read OK: a disk missing from now on is a change
+    local dev dtype rest info k v t w c label found=0
+    declare -A s
     while read -r dev _ dtype rest; do
         [[ $dev == /dev/* ]] || continue
-        [[ $dtype == nvme* ]] && (( SEEN_NVME )) && continue   # already read via hwmon
         # smartctl's exit code is a bitmask that is often non-zero on healthy disks; ignore it
-        info=$(priv smartctl -i -A -d "$dtype" "$dev" 2>/dev/null </dev/null)
-        t="" model=""
-        IFS=$'\t' read -r t model < <(awk '
-            /^(Device Model|Model Number|Product):/ { m = $0; sub(/^[^:]*:[ \t]*/, "", m) }
-            $1 == "194"                    { t = $10 }
-            $1 == "190" && t == ""         { t = $10 }
-            /^Current Drive Temperature:/  { t = $4 }
-            /^Temperature:/                { t = $2 }
-            END { if (t != "") printf "%s\t%s\n", t, m }' <<<"$info") || true
-        t=$(to_int "$t") || continue
-        sane "$t" && (( t > 0 )) || continue        # RAID virtual disks often report 0 / nothing
-        if [[ $dtype == nvme* || $dev == /dev/nvme* ]]; then
-            w=$NVME_WARN c=$NVME_CRIT
-        else
-            w=$DISK_WARN c=$DISK_CRIT
-        fi
+        info=$(priv smartctl -H -i -A -d "$dtype" "$dev" 2>/dev/null </dev/null)
+        s=()
+        while IFS='=' read -r k v; do [[ -n $k ]] && s[$k]=$v; done < <(awk '
+            function val(line) { sub(/^[^:]*:[ \t]*/, "", line); return line }
+            /^(Device Model|Model Number|Product):/   { o["model"] = val($0) }
+            /^Vendor:/                                { o["vendor"] = val($0) }
+            /^Serial [Nn]umber:/                      { o["serial"] = val($0) }
+            /^Firmware Version:/ || /^Revision:/      { o["fw"] = val($0) }
+            /self-assessment test result:/            { o["health"] = $NF }
+            /^SMART Health Status:/                   { o["health"] = val($0) }
+            /^Current Drive Temperature:/             { o["temp"] = $4 }
+            /^Temperature:/                           { o["temp"] = $2 }
+            /^Critical Warning:/                      { o["nvcw"] = $3 }
+            /^Percentage Used:/                       { o["life"] = 100 - int($3) }
+            /^Media and Data Integrity Errors:/       { o["nvmerr"] = $NF }
+            /^Power On Hours:/                        { o["poh"] = $NF }
+            /^Percentage used endurance indicator:/   { o["life"] = 100 - int($5) }
+            /^Elements in grown defect list:/         { o["grown"] = $NF }
+            $1 ~ /^[0-9]+$/ && NF >= 10 {               # ATA attribute table row
+                id = $1; name = $2; norm = $4 + 0; when = $9; raw = $10
+                if (id == 194) o["temp"] = raw
+                if (id == 190 && !("temp" in o)) o["temp"] = raw
+                if (id == 5)   o["realloc"] = raw
+                if (id == 197) o["pending"] = raw
+                if (id == 198) o["offunc"] = raw
+                if (id == 187) o["repunc"] = raw
+                if (id == 199) o["crc"] = raw
+                if (id == 9)   o["poh"] = raw
+                if (name ~ /Media_Wearout_Indicator|Wear_Leveling_Count|Percent_Life|SSD_Life_Left|Lifetime_Remain|Remaining_Lifetime/)
+                    if (!("life" in o) || norm < o["life"]) o["life"] = norm
+                if (when == "FAILING_NOW") o["failnow"] = o["failnow"] " " name
+                if (when == "In_the_past") o["failpast"] = o["failpast"] " " name
+            }
+            END { for (k in o) printf "%s=%s\n", k, o[k] }' <<<"$info")
         label=$dev
         [[ $dtype == *,* ]] && label=${dtype#*+}    # "sat+megaraid,3" -> "megaraid,3"
-        check disk "$label ${model:0:22}" "$t" "$w" "$c"
-        found=1
+        local model=${s[model]:-}
+        [[ -n ${s[vendor]:-} && $model != "${s[vendor]}"* ]] && model="${s[vendor]} $model"
+
+        # temperature (NVMe already read via hwmon)
+        if t=$(to_int "${s[temp]:-}") && sane "$t" && (( t > 0 )) &&
+           ! [[ ($dtype == nvme* || $dev == /dev/nvme*) && $SEEN_NVME == 1 ]]; then
+            if [[ $dtype == nvme* || $dev == /dev/nvme* ]]; then
+                w=$NVME_WARN c=$NVME_CRIT
+            else
+                w=$DISK_WARN c=$DISK_CRIT
+            fi
+            check disk "$label ${model:0:22}" "$t" "$w" "$c"
+            found=1
+        fi
+
+        # RAID logical disks report no SMART health of their own: skip them here
+        [[ -n ${s[health]:-} ]] || continue
+        (( DO_STORAGE )) && smart_line "$label ${model:0:22}"
+        [[ -n ${s[serial]:-} ]] && fp_add disk "$label" "$model ${s[serial]}"
+        [[ -n ${s[fw]:-} ]]     && fp_add firmware.disk "$label" "${s[fw]}"
     done <<<"$scan"
     (( found )) || note "disk: smartctl found devices but none reported a temperature"
 }
 
-check_gpu() {
-    command -v nvidia-smi >/dev/null 2>&1 || return 0
-    local out idx gname t
-    if ! out=$("${TMO[@]}" nvidia-smi --query-gpu=index,name,temperature.gpu \
-                 --format=csv,noheader,nounits 2>/dev/null </dev/null); then
-        note "gpu: nvidia-smi failed"
+# smart_line NAME  - SMART verdict for the disk just parsed into s[]
+smart_line() {
+    local st=0 why=() n v
+    case ${s[health]} in PASSED|OK) ;; *) st=2; why+=("health ${s[health]}") ;; esac
+    [[ -n ${s[failnow]:-} ]]  && { st=2; why+=("failing now:${s[failnow]}"); }
+    [[ -n ${s[failpast]:-} ]] && { (( st < 1 )) && st=1; why+=("failed in past:${s[failpast]}"); }
+    [[ -n ${s[nvcw]:-} && ${s[nvcw]} != 0x00 ]] && { st=2; why+=("NVMe critical warning ${s[nvcw]}"); }
+    for n in realloc pending offunc repunc crc nvmerr grown; do
+        v=$(to_int "${s[$n]:-0}") || v=0
+        if (( v > 0 )); then (( st < 1 )) && st=1; why+=("$n $v"); fi
+    done
+    local life=${s[life]:-} detail="${s[health]}"
+    if [[ -n $life ]]; then
+        if   (( life <= SSD_LIFE_CRIT )); then st=2; why+=("life ${life}%")
+        elif (( life <= SSD_LIFE_WARN )); then (( st < 1 )) && st=1; why+=("life ${life}%")
+        fi
+        detail+=", life ${life}%"
+    fi
+    [[ -n ${s[poh]:-} ]] && detail+=", $(to_int "${s[poh]}") h"
+    if (( ${#why[@]} )); then
+        detail+=": $(IFS=,; echo "${why[*]}")"
+    else
+        detail+=", no bad sectors/errors"
+    fi
+    line storage "$st" smart "$1" "$(short "$detail" 80)"
+}
+
+# ---------------------------------------------------------------- storage
+
+check_storage() {
+    (( DO_STORAGE )) || return 0
+    local st n k v rest
+
+    # RAID logical disks, as the OS sees them
+    local raid=0 name model state ro
+    while read -r rest; do
+        [[ $rest =~ NAME=\"([^\"]*)\"\ MODEL=\"([^\"]*)\"\ STATE=\"([^\"]*)\"\ RO=\"([^\"]*)\" ]] || continue
+        name=${BASH_REMATCH[1]} model=$(trim "${BASH_REMATCH[2]}") state=${BASH_REMATCH[3]} ro=${BASH_REMATCH[4]}
+        shopt -s nocasematch
+        [[ $model == *PERC* || $model == *MegaRAID* || $model == *RAID* || $model == *"Logical Vol"* ]] || { shopt -u nocasematch; continue; }
+        shopt -u nocasematch
+        st=0; [[ $state == running && $ro == 0 ]] || st=2
+        line storage "$st" raid "$name $(short "$model" 25)" "state ${state:-?}, $([[ $ro == 0 ]] && echo read-write || echo READ-ONLY)"
+        raid=1
+    done < <(lsblk -dn -P -o NAME,MODEL,STATE,RO 2>/dev/null)
+    if (( raid )) && ! command -v perccli64 >/dev/null 2>&1 && ! command -v storcli64 >/dev/null 2>&1; then
+        note "raid: the OS cannot see a logical disk's RAID state (optimal/degraded/rebuild) without perccli64/storcli64; a degraded mirror shows up instead through the iDRAC drive sensors, SEL drive events, SMART and the disk baseline"
+    fi
+
+    # iDRAC: drive-bay sensors and the chassis drive-fault flag
+    if (( DO_IPMI )) && bmc_ready; then
+        local id ent rd floor out
+        out=$(ipmi sdr type "Drive Slot / Bay" 2>/dev/null </dev/null) || out=""
+        while IFS='|' read -r n id st ent rd; do
+            n=$(trim "$n") st=$(trim "$st") rd=$(trim "$rd")
+            [[ -n $n ]] || continue
+            floor=$(bmc_floor "$st") || continue
+            shopt -s nocasematch
+            st=0
+            if   [[ $rd == *fault* || $rd == *"failed array"* ]]; then st=2
+            elif [[ $rd == *predictive* || $rd == *"critical array"* || $rd == *rebuild* ]]; then st=1
+            fi
+            shopt -u nocasematch
+            (( floor > st )) && st=$floor
+            line storage "$st" bay "bmc $n" "${rd:-no state reported}"
+        done <<<"$out"
+        v=$(chassis_field "Drive Fault")
+        if [[ -n $v ]]; then
+            st=0; [[ $v == false ]] || st=2
+            line storage "$st" bay "bmc chassis drive fault" "$v"
+        fi
+    fi
+
+    # kernel: disk, RAID and filesystem errors since boot
+    local klog
+    if klog=$(journalctl -k -b -q --no-pager 2>/dev/null </dev/null) && [[ -n $klog ]] ||
+       klog=$(priv journalctl -k -b -q --no-pager 2>/dev/null </dev/null) && [[ -n $klog ]]; then
+        local hits last
+        hits=$(grep -E -i 'megaraid_sas.*\b(degraded|offline|failed|fault|faulty|predictive|rebuild)\b|I/O error|critical medium error|Medium Error|EXT4-fs error|EXT4-fs warning.*(error|corrupt)|XFS.*(corrupt|metadata I/O error|Internal error)|BTRFS (error|critical)|Remounting filesystem read-only' <<<"$klog")
+        if [[ -n $hits ]]; then
+            n=$(wc -l <<<"$hits"); last=$(tail -1 <<<"$hits"); last=${last#*kernel: }
+            line storage 1 kernel "disk/RAID errors this boot" "$n lines, last: $(short "$last" 60)"
+        else
+            line storage 0 kernel "disk/RAID errors this boot" "none in kernel log"
+        fi
+    else
+        note "storage: kernel log not readable (journalctl -k), disk/RAID errors not checked"
+    fi
+
+    # filesystems: space, inodes, read-only
+    declare -A ipct=() opts=()
+    local src fstype size used avail pct mnt
+    while read -r src size used avail pct mnt; do
+        [[ $pct == *% ]] && ipct[$mnt]=${pct%\%}
+    done < <(df -Pi 2>/dev/null | tail -n +2)
+    while read -r mnt v; do opts[$mnt]=$v; done < <(findmnt -rn -o TARGET,OPTIONS 2>/dev/null)
+    # fstab mount points and their options: a mount that should be writable but is
+    # read-only (e.g. ext4 errors=remount-ro fired) is CRIT; read-only images that are
+    # not in fstab (snaps, WSL driver/header mounts) are full by design and skipped
+    declare -A fstab=()
+    while read -r src mnt fstype v rest; do
+        [[ $src == '#'* || -z $mnt || $mnt == none ]] && continue
+        fstab[$mnt]=$v
+    done 2>/dev/null </etc/fstab
+    declare -A seen=()
+    local ro want_rw
+    while read -r src fstype size used avail pct mnt; do
+        case $fstype in ext2|ext3|ext4|xfs|btrfs|vfat|f2fs|zfs|jfs) ;; *) continue ;; esac
+        [[ -v seen[$mnt] ]] && continue; seen[$mnt]=1
+        ro=0; [[ ,${opts[$mnt]:-}, == *,ro,* ]] && ro=1
+        want_rw=0
+        if [[ $mnt == / || -v fstab[$mnt] ]] && [[ ,${fstab[$mnt]:-defaults}, != *,ro,* ]]; then want_rw=1; fi
+        (( ro && ! want_rw )) && continue
+        pct=${pct%\%}; local ip=${ipct[$mnt]:-}
+        st=0
+        local worst=$pct; [[ $ip =~ ^[0-9]+$ ]] && (( ip > worst )) && worst=$ip
+        if (( worst >= FS_CRIT )); then st=2; elif (( worst >= FS_WARN )); then st=1; fi
+        v=$(printf '%3d%% used, %s free' "$pct" "$(awk -v k="$avail" 'BEGIN{ g=k/1048576; if (g >= 10) printf "%d GiB", g; else printf "%.1f GiB", g }')")
+        [[ $ip =~ ^[0-9]+$ ]] && v+=", inodes ${ip}%"
+        v+="  (warn $FS_WARN, crit $FS_CRIT)"
+        if (( ro )); then st=2; v="READ-ONLY (should be read-write), $v"; fi
+        line storage "$st" fs "$mnt" "$v"
+    done < <(df -PT 2>/dev/null | tail -n +2)
+
+    # ext4 error counters (persist in the superblock until fsck clears them)
+    local d cnt first ok_devs=()
+    for d in /sys/fs/ext4/*/errors_count; do
+        [[ -r $d ]] || continue
+        cnt=$(cat "$d" 2>/dev/null) || continue
+        n=${d%/errors_count}; n=${n##*/}
+        if [[ $cnt =~ ^[0-9]+$ ]] && (( cnt > 0 )); then
+            first=$(cat "${d%/errors_count}/first_error_time" 2>/dev/null)
+            [[ $first =~ ^[0-9]+$ ]] && (( first > 0 )) && first=$(date -u -d "@$first" '+%F %T UTC' 2>/dev/null)
+            line storage 1 fs "ext4 errors on $n" "$cnt recorded, first ${first:-unknown} (run fsck at next maintenance)"
+        else
+            ok_devs+=("$n")
+        fi
+    done
+    (( ${#ok_devs[@]} )) && line storage 0 fs "ext4 error counters" "0 on $(IFS=,; echo "${ok_devs[*]}" | sed 's/,/, /g')"
+    return 0
+}
+
+# ---------------------------------------------------------------- security
+
+# Hardware fingerprint for the baseline. Each source adds its category only when it
+# could be read, so a source that is unreadable this run is skipped, not reported missing.
+collect_fingerprint() {
+    local out k v l s p ser
+    if command -v dmidecode >/dev/null 2>&1 && out=$(priv dmidecode -t 1 -t 2 -t 3 -t 4 -t 17 2>/dev/null </dev/null) && [[ -n $out ]]; then
+        FP_CATS[system]=1 FP_CATS[cpu]=1 FP_CATS[dimm]=1
+        while IFS=$'\t' read -r k v l; do
+            [[ -n $k ]] && fp_add "$k" "$v" "$l"
+        done < <(awk '
+            function val(line) { sub(/^[^:]*:[ \t]*/, "", line); gsub(/[ \t]+$/, "", line); return line }
+            /^Handle /                        { t = "" }
+            /^System Information/             { t = "sys" }
+            /^Base Board Information/         { t = "board" }
+            /^Chassis Information/            { t = "chassis" }
+            /^Processor Information/          { t = "cpu"; sock = ""; ver = ""; id = "" }
+            /^Memory Device$/                 { t = "dimm"; loc = ""; size = ""; ser = "" }
+            t == "sys"     && /^\tProduct Name:/  { print "system\tproduct\t" val($0) }
+            t == "sys"     && /^\tSerial Number:/ { print "system\tservice tag\t" val($0) }
+            t == "board"   && /^\tSerial Number:/ { print "system\tboard serial\t" val($0) }
+            t == "chassis" && /^\tSerial Number:/ { print "system\tchassis serial\t" val($0) }
+            t == "cpu"  && /^\tSocket Designation:/ { sock = val($0) }
+            t == "cpu"  && /^\tVersion:/          { ver = val($0) }
+            t == "cpu"  && /^\tID:/               { id = val($0) }
+            t == "cpu"  && /^\tStatus:/           { print "cpu\t" sock "\t" (ver == "" ? val($0) : ver " / " id) }
+            t == "dimm" && /^\tSize:/             { size = val($0) }
+            t == "dimm" && /^\tLocator:/          { loc = val($0) }
+            t == "dimm" && /^\tSerial Number:/    { ser = val($0) }
+            t == "dimm" && /^\tPart Number:/      { print "dimm\t" loc "\t" (size ~ /No Module/ ? "empty" : size " " ser) }
+            ' <<<"$out")
+        v=$(priv dmidecode -s bios-version 2>/dev/null </dev/null) && [[ -n $v ]] && fp_add firmware.bios bios "$v"
+    fi
+    if (( DO_IPMI )) && bmc_ready; then
+        if out=$(ipmi mc info 2>/dev/null </dev/null); then
+            v=$(awk -F: '/^Firmware Revision/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2 }' <<<"$out")
+            [[ -n $v ]] && fp_add firmware.bmc "bmc firmware" "$v"
+        fi
+        if out=$(priv ipmitool fru 2>/dev/null </dev/null) && [[ -n $out ]]; then
+            FP_CATS[fru]=1
+            while IFS=$'\t' read -r k v; do
+                [[ -n $k && -n $v ]] && fp_add fru "$k" "$v"
+            done < <(awk -F: '
+                function flush() { if (dev != "" && sig != "") print dev "\t" sig; sig = "" }
+                function val() { v = $0; sub(/^[^:]*:[ \t]*/, "", v); gsub(/[ \t]+$/, "", v); return v }
+                /^FRU Device Description/ { flush(); dev = val(); sub(/ \(ID [0-9]+\)$/, "", dev) }
+                /^ (Board Product|Board Serial|Product Serial|Product Part Number) *:/ {
+                    v = val(); if (v != "") sig = (sig == "" ? v : sig " / " v) }
+                END { flush() }' <<<"$out")
+        fi
+    fi
+    if command -v lspci >/dev/null 2>&1 && out=$(lspci -n 2>/dev/null) && [[ -n $out ]]; then
+        FP_CATS[pci]=1
+        while read -r s rest; do [[ -n $s ]] && fp_add pci "$s" "$rest"; done <<<"$out"
+    fi
+    local nic mac
+    for nic in /sys/class/net/*; do
+        [[ -e $nic/device ]] || continue           # physical NICs only
+        FP_CATS[nic]=1
+        mac=$(ethtool -P "${nic##*/}" 2>/dev/null | awk '{ print $NF }')
+        [[ $mac == *:*:* && $mac != 00:00:00:00:00:00 ]] || mac=$(cat "$nic/address" 2>/dev/null)
+        fp_add nic "${nic##*/}" "$mac"
+    done
+    if command -v lsusb >/dev/null 2>&1 && out=$(lsusb 2>/dev/null) && [[ -n $out ]]; then
+        FP_CATS[usb]=1
+        declare -A cnt=() nm=()
+        while read -r _ _ _ _ _ id rest; do
+            [[ $id == *:* ]] || continue
+            cnt[$id]=$(( ${cnt[$id]:-0} + 1 )); nm[$id]=$rest
+        done <<<"$out"
+        for k in "${!cnt[@]}"; do fp_add usb "$k" "${cnt[$k]}x $(short "${nm[$k]}" 40)"; done
+    fi
+}
+
+# baseline file: "@accepted<TAB>time", "@sel_ack<TAB>id<TAB>timestamp", "cat:key<TAB>value"
+BL_FILE() { printf '%s/baseline' "$STATE_DIR"; }
+load_baseline() {
+    BL=() BL_CATS=() BL_TIME="" ACK_ID="" ACK_TS="" HAVE_BL=0 HAVE_ACK=0
+    [[ -r $(BL_FILE) ]] || return 0
+    local k v w
+    while IFS=$'\t' read -r k v w; do
+        case $k in
+            '#'*|'') ;;
+            @accepted) BL_TIME=$v ;;
+            @sel_ack)  ACK_ID=$v ACK_TS=$w; HAVE_ACK=1 ;;
+            *:*)       BL[$k]=$v; BL_CATS[${k%%:*}]=1 ;;
+        esac
+    done <"$(BL_FILE)"
+    HAVE_BL=1
+}
+
+# write current fingerprint + SEL position; keep baseline parts not readable this run
+write_baseline() {
+    local tmp k c ack_id=$ACK_ID ack_ts=$ACK_TS have_ack=$HAVE_ACK
+    if (( SEL_OK )); then
+        have_ack=1
+        if (( ${#SEL_ID[@]} )); then ack_id=${SEL_ID[-1]} ack_ts=${SEL_TS[-1]}; else ack_id="" ack_ts="(empty)"; fi
+    fi
+    if ! { [[ -d $STATE_DIR ]] || mkdir -p "$STATE_DIR" 2>/dev/null; } || [[ ! -w $STATE_DIR ]]; then
+        line security 1 hw "baseline: accept" "cannot write $STATE_DIR (create it: sudo install -d -o $(id -un) -m 0750 $STATE_DIR)"
+        return 1
+    fi
+    tmp=$(mktemp "$STATE_DIR/.baseline.XXXXXX") || return 1
+    {
+        echo "# healthcheck hardware baseline - written by 'healthcheck --accept'; do not edit"
+        printf '@accepted\t%s by %s\n' "$(date -u '+%F %T UTC')" "$(id -un)"
+        (( have_ack )) && printf '@sel_ack\t%s\t%s\n' "$ack_id" "$ack_ts"
+        for k in "${!FP[@]}"; do printf '%s\t%s\n' "$k" "${FP[$k]}"; done
+        for k in "${!BL[@]}"; do
+            c=${k%%:*}; [[ -v FP_CATS[$c] ]] || printf '%s\t%s\n' "$k" "${BL[$k]}"
+        done
+    } | sort >"$tmp" && mv -f "$tmp" "$(BL_FILE)" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# compare the fingerprint with the baseline, category by category
+compare_fingerprint() {
+    local c k n diffs st
+    for c in "${FP_ORDER[@]}"; do
+        if [[ ! -v FP_CATS[$c] ]]; then
+            if [[ -v BL_CATS[$c] ]]; then
+                case $c in
+                    disk|firmware.disk) (( DO_DISKS )) || continue ;;
+                    fru|firmware.bmc)   (( DO_IPMI ))  || continue ;;
+                esac
+                note "security: '$c' not readable this run (needs sudo?), not compared with the baseline"
+            fi
+            continue
+        fi
+        if [[ ! -v BL_CATS[$c] ]]; then
+            info_line hw "$c" "not in the baseline yet (run --accept to add it)"
+            continue
+        fi
+        case $c in firmware.*|usb) st=1 ;; *) st=2 ;; esac
+        n=0 diffs=0
+        declare -A keys=()
+        for k in "${!FP[@]}" "${!BL[@]}"; do [[ $k == "$c:"* ]] && keys[$k]=1; done
+        while IFS= read -r k; do
+            [[ -n $k ]] || continue
+            n=$(( n + 1 ))
+            if   [[ ! -v BL[$k] ]]; then sec_line "$st" hw "$(short "$c ${k#*:}" 34)" "added: $(short "${FP[$k]}" 60)"; diffs=$(( diffs + 1 ))
+            elif [[ ! -v FP[$k] ]]; then sec_line "$st" hw "$(short "$c ${k#*:}" 34)" "REMOVED: was $(short "${BL[$k]}" 55)"; diffs=$(( diffs + 1 ))
+            elif [[ ${FP[$k]} != "${BL[$k]}" ]]; then
+                sec_line "$st" hw "$(short "$c ${k#*:}" 34)" "changed: $(short "${BL[$k]}" 30) -> $(short "${FP[$k]}" 30)"; diffs=$(( diffs + 1 ))
+            fi
+        done < <(printf '%s\n' "${!keys[@]}" | sort)
+        unset keys
+        (( diffs )) || line security 0 hw "$c" "$n $( (( n == 1 )) && echo "item matches" || echo "items match") the baseline"
+    done
+}
+
+# SEL records -> SEL_ID / SEL_TS / SEL_SENSOR / SEL_EVENT / SEL_DIR
+read_sel() {
+    SEL_OK=0 SEL_ID=() SEL_TS=() SEL_SENSOR=() SEL_EVENT=() SEL_DIR=()
+    local out id d t sn ev dir
+    out=$(ipmi sel elist 2>/dev/null </dev/null) || return 0
+    SEL_OK=1
+    while IFS='|' read -r id d t sn ev dir; do
+        id=$(trim "$id"); [[ $id =~ ^[0-9a-fA-F]+$ ]] || continue
+        SEL_ID+=("$id") SEL_TS+=("$(trim "$d") $(trim "$t")") SEL_SENSOR+=("$(trim "$sn")")
+        SEL_EVENT+=("$(trim "$ev")") SEL_DIR+=("$(trim "$dir")")
+    done <<<"$out"
+}
+
+# classify SEL record i: prints "GROUP<TAB>ST<TAB>NAME", or "other"
+sel_class() {
+    local sn=${SEL_SENSOR[$1]} ev=${SEL_EVENT[$1]} dir=${SEL_DIR[$1]}
+    shopt -s nocasematch
+    local r=other
+    if   [[ $ev == *"log area reset"* || $ev == *cleared* ]];                     then r=$'security\t2\tSEL cleared'
+    elif [[ $sn == *intrusion* || $sn == *"physical security"* ]]; then
+        [[ $dir == Asserted && $ev == *intrusion* ]] && r=$'security\t2\tcover opened' || r=skip
+    elif [[ $sn == *"drive slot"* && $ev == *"drive present"* ]]; then
+        if [[ $dir == Deasserted ]]; then r=$'security\t2\tdrive removed'; else r=$'security\t2\tdrive inserted'; fi
+    elif [[ $sn == *"drive slot"* && ( $ev == *fault* || $ev == *"failed array"* ) ]]; then r=$'storage\t2\tdrive failed'
+    elif [[ $sn == *"drive slot"* && ( $ev == *predictive* || $ev == *"critical array"* || $ev == *rebuild* ) ]]; then
+        r=$'storage\t1\tRAID degraded/rebuild'
+    elif [[ $ev == *"memory added"* || $ev == *"memory removed"* || $sn == *"memory added"* || $sn == *"memory removed"* ]]; then
+        r=$'security\t2\tmemory added/removed'
+    elif [[ $ev == *"presence detected"* && $dir == Deasserted ]];                 then r=$'security\t2\tcomponent removed'
+    elif [[ $sn == *"power supply"* && $ev == *"ac lost"* && $dir == Asserted ]];   then r=$'security\t1\tAC power loss'
+    fi
+    shopt -u nocasematch
+    printf '%s' "$r"
+}
+
+check_security() {
+    (( DO_SECURITY )) || return 0
+    local i v st start=0 g name cls
+    collect_fingerprint
+    SEL_OK=0 SEL_ID=() SEL_TS=()
+    if (( DO_IPMI )) && bmc_ready; then
+        # the cover, right now
+        local out n id ent rd open=0
+        out=$(ipmi sdr type "Physical Security" 2>/dev/null </dev/null) || out=""
+        while IFS='|' read -r n id st ent rd; do
+            [[ $(trim "$n") == *[Ii]ntrusion* && $rd == *[Ii]ntrusion* ]] && open=1
+        done <<<"$out"
+        [[ $(chassis_field "Chassis Intrusion") == active ]] && open=1
+        if [[ -n $out || -n $(chassis_field "Chassis Intrusion") ]]; then
+            if (( open )); then line security 2 chassis "bmc chassis cover" "OPEN now (iDRAC intrusion sensor)"
+            else                line security 0 chassis "bmc chassis cover" "closed (iDRAC intrusion sensor)"
+            fi
+        fi
+        read_sel
+        if (( SEL_OK )); then
+            v=$(ipmi sel info 2>/dev/null </dev/null)
+            [[ $v == *"Overflow"*true* ]] && line security 1 sel "SEL capacity" "full: new events are being dropped (clear it after saving: ipmitool sel save FILE)"
+        fi
+    fi
+
+    load_baseline
+    if (( ACCEPT )); then
+        if (( HAVE_BL )); then
+            info_line hw "baseline: accept" "changes accepted below are relative to the baseline of $BL_TIME"
+        fi
+    elif (( ! HAVE_BL )); then
+        line security 1 hw "baseline" "none in $STATE_DIR: run 'healthcheck --accept' once the hardware is known-good"
+        if (( SEL_OK )); then
+            local -A hist=()
+            for i in "${!SEL_ID[@]}"; do
+                cls=$(sel_class "$i"); [[ $cls == other || $cls == skip ]] && continue
+                name=${cls##*$'\t'}; hist[$name]=$(( ${hist[$name]:-0} + 1 ))
+            done
+            for name in "${!hist[@]}"; do info_line sel "$name" "${hist[$name]} in the SEL so far (not judged: no baseline)"; done
+        fi
         return 0
     fi
-    while IFS=',' read -r idx gname t; do
-        t=$(to_int "$t") || continue
-        check gpu "GPU$(trim "$idx") $(trim "$gname")" "$t" "$GPU_WARN" "$GPU_CRIT"
-    done <<<"$out"
+
+    (( HAVE_BL )) && compare_fingerprint
+
+    # SEL events since the acknowledged record
+    if (( SEL_OK && HAVE_BL && ! HAVE_ACK )); then
+        info_line sel "SEL position" "not in the baseline yet (run --accept to add it)"
+    elif (( SEL_OK && HAVE_ACK )); then
+        if [[ -n $ACK_ID ]]; then
+            start=-1
+            for i in "${!SEL_ID[@]}"; do
+                [[ ${SEL_ID[$i]} == "$ACK_ID" && ${SEL_TS[$i]} == "$ACK_TS" ]] && { start=$(( i + 1 )); break; }
+            done
+            if (( start < 0 )); then
+                sec_line 2 sel "SEL cleared or rewritten" "record #$ACK_ID ($ACK_TS) from the baseline is gone"
+                start=0
+            fi
+        fi
+        local shown=0 other=0 ac=0 ac_last="" found=0
+        for (( i = start; i < ${#SEL_ID[@]}; i++ )); do
+            cls=$(sel_class "$i")
+            case $cls in
+                skip) continue ;;
+                other) other=$(( other + 1 )); continue ;;
+            esac
+            IFS=$'\t' read -r g st name <<<"$cls"
+            if [[ $name == "AC power loss" ]]; then
+                ac=$(( ac + 1 )); ac_last="${SEL_TS[$i]} (#${SEL_ID[$i]})"; continue
+            fi
+            found=1
+            if (( shown >= 12 )); then shown=$(( shown + 1 )); continue; fi
+            shown=$(( shown + 1 ))
+            v="${SEL_TS[$i]} (#${SEL_ID[$i]})"
+            [[ $name == drive* || $name == "component removed" || $name == RAID* ]] && v+=": $(short "${SEL_SENSOR[$i]}" 30)"
+            if [[ $g == storage ]]; then (( DO_STORAGE )) && line storage "$st" sel "$name" "$v"
+            else sec_line "$st" sel "$name" "$v"
+            fi
+        done
+        (( shown > 12 )) && sec_line 2 sel "more SEL events" "$(( shown - 12 )) not shown (sudo ipmitool sel elist)"
+        if (( ac )); then
+            found=1
+            sec_line 1 sel "AC power loss" "$ac since the baseline, last $ac_last: cover openings while fully unpowered are not logged"
+        fi
+        (( found )) || line security 0 sel "new SEL security events" "none since ${ACK_TS:-the baseline}${ACK_ID:+ (#$ACK_ID)}"
+        (( other )) && info_line sel "other new SEL events" "$other (sudo ipmitool sel elist)"
+    fi
+
+    if (( ACCEPT )); then
+        if write_baseline; then
+            local items=${#FP[@]} upto=none
+            (( ${#SEL_ID[@]} )) && upto="#${SEL_ID[-1]}"
+            line security 0 hw "baseline: accepted" "$items items$( (( SEL_OK )) && echo ", SEL up to $upto") -> $(BL_FILE)"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------- runners
 
 run_local() {
     reset_counts
+    HAVE_ACK=0 SEL_OK=0
     HOST=$(hostname 2>/dev/null || uname -n)
     (( QUIET )) || printf '== %s  %s ==\n' "$HOST" "$(date '+%F %T %Z')"
     check_hwmon
     check_ipmi
     check_power
     check_disks
+    check_storage
     check_gpu
+    check_security
     (( N_SENSORS == 0 )) && HOST_STATUS=$(worse "$HOST_STATUS" 3)
     if (( ! QUIET )); then
         local n
         for n in "${NOTES[@]}"; do printf '  --    %s\n' "$n"; done
     fi
-    local pw=""
-    if (( N_POWER > 0 )); then
-        pw="; power ${POWER_W:-?} W${POWER_MAX:+ (max $POWER_MAX)}, $N_POWER power checks ($P_WARN warn, $P_CRIT crit)"
-    fi
+    local extra="" g
+    for g in "${G_ORDER[@]}"; do
+        extra+="; $g"
+        [[ $g == power && -n $POWER_W ]] && extra+=" ${POWER_W} W${POWER_MAX:+ (max $POWER_MAX)},"
+        extra+=" ${G_N[$g]} checks (${G_W[$g]} warn, ${G_C[$g]} crit)"
+    done
     if (( N_SENSORS > 0 )); then
         printf 'RESULT %s: %s - %d sensors (%d warn, %d crit), hottest %d C (%s)%s\n' \
-            "$HOST" "${STATUS_WORD[HOST_STATUS]}" "$N_SENSORS" "$N_WARN" "$N_CRIT" "$HOT_T" "$HOT_NAME" "$pw"
+            "$HOST" "${STATUS_WORD[HOST_STATUS]}" "$N_SENSORS" "$N_WARN" "$N_CRIT" "$HOT_T" "$HOT_NAME" "$extra"
     else
-        printf 'RESULT %s: %s - no temperature sensors readable%s\n' "$HOST" "${STATUS_WORD[HOST_STATUS]}" "$pw"
+        printf 'RESULT %s: %s - no temperature sensors readable%s\n' "$HOST" "${STATUS_WORD[HOST_STATUS]}" "$extra"
     fi
     return "$HOST_STATUS"
 }
@@ -463,11 +984,15 @@ run_local() {
 run_remote() {
     local host=$1 v envs="" fwd="" rc
     for v in "${THRESHOLD_VARS[@]}"; do envs+="$v=${!v} "; done
-    (( QUIET ))    && fwd+=" --quiet"
-    (( DO_IPMI ))  || fwd+=" --no-ipmi"
-    (( DO_POWER )) || fwd+=" --no-power"
-    (( DO_DISKS )) || fwd+=" --no-disks"
-    (( USE_SUDO )) || fwd+=" --no-sudo"
+    [[ -n $STATE_SET ]] && envs+="HEALTHCHECK_STATE=$(printf '%q' "$STATE_DIR") "
+    (( QUIET ))       && fwd+=" --quiet"
+    (( ACCEPT ))      && fwd+=" --accept"
+    (( DO_IPMI ))     || fwd+=" --no-ipmi"
+    (( DO_POWER ))    || fwd+=" --no-power"
+    (( DO_DISKS ))    || fwd+=" --no-disks"
+    (( DO_STORAGE ))  || fwd+=" --no-storage"
+    (( DO_SECURITY )) || fwd+=" --no-security"
+    (( USE_SUDO ))    || fwd+=" --no-sudo"
     ssh "${SSH_OPTS[@]}" "$host" \
         "t=\$(mktemp) || exit 3; cat >\"\$t\"; env $envs bash \"\$t\"$fwd; rc=\$?; rm -f \"\$t\"; exit \$rc" \
         <"$SELF"
@@ -506,9 +1031,14 @@ while (( $# )); do
                            [[ -n $line ]] && HOSTS+=("$line")
                        done <"$2"
                        shift ;;
+        --accept)      ACCEPT=1 ;;
+        --state-dir)   [[ -n ${2:-} ]] || die "--state-dir needs a directory"
+                       STATE_DIR=$2 STATE_SET=1; shift ;;
         --no-ipmi)     DO_IPMI=0 ;;
         --no-power)    DO_POWER=0 ;;
         --no-disks)    DO_DISKS=0 ;;
+        --no-storage)  DO_STORAGE=0 ;;
+        --no-security) DO_SECURITY=0 ;;
         --no-sudo)     USE_SUDO=0 ;;
         -h|--help)     usage; exit 0 ;;
         --)            shift; HOSTS+=("$@"); break ;;
@@ -519,7 +1049,7 @@ while (( $# )); do
 done
 
 for v in "${THRESHOLD_VARS[@]}"; do
-    [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number (degrees C, or watts for POWER_*) (got '${!v}')"
+    [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number (got '${!v}')"
 done
 if (( ${#HOSTS[@]} > 0 )) && [[ ! -r $SELF ]]; then
     die "cannot locate own script file to send to remote hosts"
@@ -528,6 +1058,7 @@ fi
 if (( WATCH )); then
     while :; do
         run_all
+        ACCEPT=0                                   # accept once, then just watch
         sleep "$WATCH"
         (( QUIET )) || echo
     done
