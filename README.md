@@ -26,7 +26,7 @@ may need small parsing fixes; please report the `ipmitool sdr` output that confu
 ## Deploying
 
 The ansible-playbooks repo deploys a **pinned tag** of this repo to each host with the
-`sre_baremetal_watchdog` role (`omnibusansibleplaybooks/sre/roles/sre_baremetal_watchdog`):
+`sre_baremetal_watchdog` role (`omnibusansibleplaybooks/healthcheck/roles/sre_baremetal_watchdog`):
 it installs `ipmitool` and `smartmontools`, puts the script at
 `/usr/local/sbin/healthcheck`, and creates the baseline directory `/var/lib/healthcheck`.
 Change the tool here, tag a release, then bump the pinned version in the playbook.
